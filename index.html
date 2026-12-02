@@ -1,0 +1,2217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLD Builder</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#e8590c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SLD Builder">
+<style>[data-act="import"]{display:none}</style>
+<script>/* Offline stand-in for the Claude services: boards and photos live in this device's IndexedDB. */
+(function () {
+  const DBN = "sld-builder-offline";
+  let dbp = null;
+  function idb() {
+    if (dbp) return dbp;
+    dbp = new Promise((res, rej) => {
+      const r = indexedDB.open(DBN, 1);
+      r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains("boards")) d.createObjectStore("boards"); if (!d.objectStoreNames.contains("photos")) d.createObjectStore("photos"); };
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    return dbp;
+  }
+  async function tx(store, mode, fn) {
+    const d = await idb();
+    return new Promise((res, rej) => { const t = d.transaction(store, mode), s = t.objectStore(store); let out; const r = fn(s); if (r) r.onsuccess = () => { out = r.result; }; t.oncomplete = () => res(out); t.onerror = () => rej(t.error || { code: "quota_exceeded" }); t.onabort = () => rej(t.error && t.error.name === "QuotaExceededError" ? { code: "quota_exceeded" } : t.error); });
+  }
+  const photoUrls = new Map();
+  window.__photoUrl = id => photoUrls.get(id) || "";
+  let photosLoaded = null;
+  function loadPhotos() {
+    if (!photosLoaded) photosLoaded = (async () => {
+      const d = await idb();
+      await new Promise(res => { const t = d.transaction("photos", "readonly"); const c = t.objectStore("photos").openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { photoUrls.set(cur.key, URL.createObjectURL(cur.value)); cur.continue(); } }; t.oncomplete = res; t.onerror = res; });
+    })().catch(() => {});
+    return photosLoaded;
+  }
+  const rid = () => "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const blobToDataUrl = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+  async function dataUrlToBlob(u) { return await (await fetch(u)).blob(); }
+
+  const db = { collection: () => ({
+    doc: id => ({ id,
+      set: async data => { await tx("boards", "readwrite", s => s.put(JSON.parse(JSON.stringify(data)), id)); },
+      get: async () => { const v = await tx("boards", "readonly", s => s.get(id)); return { exists: !!v, data: () => v }; },
+      delete: async () => { await tx("boards", "readwrite", s => s.delete(id)); } }),
+    get: async () => { const v = await tx("boards", "readonly", s => s.getAll()); return { docs: (v || []).map(x => ({ data: () => x })) }; } }) };
+
+  const assets = {
+    upload: async blob => { const id = rid(); await tx("photos", "readwrite", s => s.put(blob, id)); photoUrls.set(id, URL.createObjectURL(blob)); return { id }; },
+    delete: async id => { await tx("photos", "readwrite", s => s.delete(id)); const u = photoUrls.get(id); if (u) URL.revokeObjectURL(u); photoUrls.delete(id); } };
+
+  async function withPhotos(text) {
+    try {
+      const data = JSON.parse(text); if (!data || !Array.isArray(data.boards)) return text;
+      const ids = new Set(); for (const b of data.boards) for (const it of b.items || []) for (const p of it.photos || []) ids.add(p);
+      const photos = {};
+      for (const id of ids) { const blob = await tx("photos", "readonly", s => s.get(id)); if (blob) photos[id] = await blobToDataUrl(blob); }
+      if (Object.keys(photos).length) data.photos = photos;
+      return JSON.stringify(data);
+    } catch (e) { return text; }
+  }
+  const downloads = { save: async ({ filename, data }) => {
+    if (typeof data === "string" && /\.json$/i.test(filename)) data = await withPhotos(data);
+    const type = /\.pdf$/i.test(filename) ? "application/pdf" : /\.csv$/i.test(filename) ? "text/csv" : /\.json$/i.test(filename) ? "application/json" : "application/octet-stream";
+    const blob = data instanceof Blob ? data : new Blob([data], { type });
+    const file = new File([blob], filename, { type });
+    if (matchMedia("(pointer:coarse)").matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: filename }); return { status: "saved" }; }
+      catch (e) { if (e && e.name === "AbortError") throw { code: "declined" }; }
+    }
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+    return { status: "saved" };
+  } };
+
+  // a restored backup may carry photos: put them on this device before the boards appear
+  document.addEventListener("change", e => {
+    const t = e.target; if (!t || t.id !== "fileIn" || !t.files || !t.files[0]) return;
+    t.files[0].text().then(async txt => {
+      try { const d = JSON.parse(txt); for (const [id, u] of Object.entries(d.photos || {})) { if (photoUrls.has(id)) continue; const b = await dataUrlToBlob(u); await tx("photos", "readwrite", s => s.put(b, id)); photoUrls.set(id, URL.createObjectURL(b)); } } catch (err) {}
+    });
+  }, true);
+
+  window.claude = { use: async name => {
+    if (name === "db") { await idb(); return db; }
+    if (name === "user") return { id: async () => "device" };
+    if (name === "downloads") return downloads;
+    if (name === "assets") { await loadPhotos(); return assets; }
+    throw { code: "not_available" };
+  } };
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  if ("serviceWorker" in navigator && location.protocol !== "file:") addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+})();
+</script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700&family=Barlow+Condensed:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/*
+VOICE: a site tool – exact, calm, quick with a thumb in a plant room.
+IDEA: a drawing board: white drawing sheet on a grey board, tools at hand beside it.
+PICTURE: the single line diagram itself, live, filling the first screen; tap a symbol to edit it.
+COLOUR and TYPE: grey board, white paper, black ink, safety orange for actions and selection. Barlow / Barlow Condensed.
+LAYOUT: slim toolbar; drawing over the edit panel on phones, drawing beside a 380px panel on laptops.
+*/
+:root{color-scheme:light dark;--bg:light-dark(#e3e6e8,#15181b);--panel:light-dark(#ffffff,#1e2226);--ink:light-dark(#15181b,#e8eaec);--mute:light-dark(#5b636b,#9aa3ab);--line:light-dark(#cfd4d8,#343a40);--field:light-dark(#f4f5f6,#262b30);--acc:#e8590c;--accSoft:light-dark(#fff0e6,#3a2413);--warn:light-dark(#b23c00,#ff9a5c);--ok:light-dark(#2b7a3d,#7fd393)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 Barlow,system-ui,sans-serif;overflow-x:clip}
+button,select,input{font:inherit;color:inherit}
+button{min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);cursor:pointer;font-weight:600;font-size:15px}
+button:disabled{opacity:.45;cursor:default}
+button.acc{background:var(--acc);border-color:var(--acc);color:#fff}
+button.ghost{border-color:transparent;background:transparent}
+button.danger{color:var(--warn)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+select,input[type=text],input[type=number],input[type=url],input[type=date]{min-height:44px;font-size:16px;border:1px solid var(--line);border-radius:8px;background:var(--field);padding:0 10px;width:100%}
+header.top{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px max(2vw,12px);background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.brand{font:700 21px/1 "Barlow Condensed",Barlow,sans-serif;margin-right:4px;white-space:nowrap}
+#boardSel{width:auto;max-width:min(52vw,320px);font-weight:600}
+.grow{flex:1 1 0}
+#saveState{font-size:13px;color:var(--mute);white-space:nowrap}
+#saveState.err{color:var(--warn);font-weight:600}
+.menuwrap{position:relative}
+.menu{position:absolute;right:0;top:50px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:6px;display:grid;min-width:230px;z-index:20}
+.menu[hidden]{display:none}
+.menu button{border:0;text-align:left;font-weight:500;background:transparent}
+.menu button:hover{background:var(--field)}
+#banner{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px max(2vw,12px);background:var(--accSoft);border-bottom:2px solid var(--acc);font-weight:600}
+#banner select{width:auto;flex:0 1 240px}
+#banner[hidden]{display:none}
+main.work{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:12px max(2vw,12px) 40px}
+@media(min-width:1000px){main.work{grid-template-columns:minmax(0,1fr) 380px;align-items:start}#panel{position:sticky;top:76px;max-height:calc(100vh - 90px);overflow:auto}}
+.canvas{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.zoombar{display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.zoombar .z{min-width:44px;padding:0 10px}
+#zLabel{font-size:13px;color:var(--mute);padding:0 4px}
+#scroller{overflow:auto;height:min(62vh,820px);background:#d5d9dc;padding:12px;-webkit-overflow-scrolling:touch}
+@media(min-width:1000px){#scroller{height:calc(100vh - 160px)}}
+#paper{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);display:inline-block;line-height:0}
+#paper svg{display:block}
+#paper .hit{cursor:pointer}
+#panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+#panel h2{font:700 20px/1.15 "Barlow Condensed",sans-serif;margin:0 0 4px}
+#panel h3{font:700 16px/1.2 Barlow,sans-serif;margin:18px 0 8px;color:var(--mute)}
+.grid+h3{margin-top:16px}
+.sub{color:var(--mute);font-size:14px;margin:0 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.row>button{flex:1 1 auto}
+.form{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.form label{display:grid;gap:3px;font-size:13px;color:var(--mute);font-weight:600}
+.form label.full{grid-column:1/-1}
+details.more{margin-top:10px;border-top:1px solid var(--line);padding-top:6px}
+details.more>summary{cursor:pointer;min-height:40px;display:flex;align-items:center;font-weight:600;color:var(--mute);font-size:14px}
+details.more>.form{margin-top:6px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px}
+.chip{min-height:36px;padding:0 10px;font-size:13px;font-weight:600;border-radius:99px;background:var(--panel)}
+.fieldrow{display:flex;gap:6px}.fieldrow>input{flex:1}
+.fieldrow>button{min-width:44px;padding:0 10px;font-size:14px}
+.photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:8px}
+.photos figure{margin:0;position:relative}.photos img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
+.photos figure button{position:absolute;top:4px;right:4px;min-height:32px;padding:0 8px;font-size:12px}
+.fmsg{font-size:13px;color:var(--mute);grid-column:1/-1}.fmsg.err{color:var(--warn);font-weight:600}
+.card{border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;background:var(--field)}
+.card .head{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-weight:600}
+.card .head .grow{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card .form select,.card .form input{background:var(--panel)}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);min-height:46px}
+.list li:first-child{border-top:0}
+.list li .grow{cursor:pointer;padding:6px 0}
+.list small{display:block;color:var(--mute);font-size:13px}
+.pill{display:inline-block;font-size:12px;font-weight:700;padding:1px 8px;border-radius:99px;margin-right:6px;background:var(--warn);color:#fff}
+.pill.info{background:var(--mute)}
+.okmsg{color:var(--ok);font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(98px,1fr));gap:8px}
+.grid button{display:grid;justify-items:center;gap:4px;padding:10px 6px;min-height:96px;font-size:13px;font-weight:600;line-height:1.15;text-align:center}
+.grid button svg{width:40px;height:40px}
+.grid button:hover{border-color:var(--acc)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:grid;place-items:center;padding:16px;z-index:30}
+.modal[hidden]{display:none}
+.dialog{background:var(--panel);border-radius:12px;padding:18px;width:min(460px,100%);max-height:90vh;overflow:auto}
+.dialog h2{font:700 22px/1.1 "Barlow Condensed",sans-serif;margin:0 0 12px}
+.msg{font-size:14px;margin-top:10px;color:var(--mute)}
+.msg.err{color:var(--warn);font-weight:600}
+.empty{padding:44px 20px;text-align:center;color:#333;font:16px/1.5 Barlow,sans-serif;background:#fff;max-width:520px;margin:20px auto;border-radius:6px}
+.empty button{margin:6px}
+.revtable{width:100%;border-collapse:collapse;font-size:14px}
+.revtable td{padding:3px}
+.revtable input{min-height:40px;font-size:15px}
+@media(prefers-reduced-motion:no-preference){#paper{transition:opacity .15s}}
+</style>
+</head>
+<body>
+<header class="top">
+  <span class="brand">SLD Builder</span>
+  <select id="boardSel" aria-label="Board"></select>
+  <button id="newBoard" type="button">New</button>
+  <span class="grow"></span>
+  <span id="saveState"></span>
+  <button id="undoBtn" type="button" disabled>Undo</button>
+  <button id="pdfBtn" type="button" class="acc">PDF</button>
+  <div class="menuwrap">
+    <button id="menuBtn" type="button" aria-label="More options" aria-expanded="false">More</button>
+    <div class="menu" id="menu" hidden>
+      <button type="button" data-act="details">Board details &amp; title block</button>
+      <button type="button" data-act="import">Import from Google Sheet</button>
+      <button type="button" data-act="summary">Asset summary (.csv)</button>
+      <button type="button" data-act="backup">Download backup (.json)</button>
+      <button type="button" data-act="restore">Restore from backup</button>
+      <button type="button" data-act="dup">Duplicate this board</button>
+      <button type="button" data-act="delete" class="danger">Delete this board</button>
+    </div>
+  </div>
+</header>
+<div id="banner" hidden></div>
+<main class="work">
+  <section class="canvas">
+    <div class="zoombar">
+      <button type="button" class="z" id="zOut" aria-label="Zoom out">−</button>
+      <button type="button" class="z" id="zFit">Fit</button>
+      <button type="button" class="z" id="zIn" aria-label="Zoom in">+</button>
+      <span id="zLabel"></span>
+      <span class="grow"></span>
+      <button type="button" id="addFree" class="acc">+ Add item</button>
+    </div>
+    <div id="scroller"><div id="paper"><div class="empty">Loading your boards…</div></div></div>
+  </section>
+  <aside id="panel"></aside>
+</main>
+<div class="modal" id="modal" hidden><div class="dialog" id="dialog" role="dialog" aria-modal="true"></div></div>
+<input type="file" id="fileIn" accept=".json,application/json" hidden>
+<script>
+{
+const NS = "http://www.w3.org/2000/svg";
+const $ = s => document.querySelector(s);
+function el(tag, attrs, text, parent) {
+  const n = document.createElementNS(NS, tag);
+  for (const k in attrs) if (attrs[k] !== undefined && attrs[k] !== null) n.setAttribute(k, attrs[k]);
+  if (text !== undefined && text !== null) n.textContent = text;
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function h(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const k in (props || {})) {
+    const v = props[k];
+    if (k === "on") for (const e in v) n.addEventListener(e, v[e]);
+    else if (k === "text") n.textContent = v;
+    else if (k === "class") n.className = v;
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) n.append(c);
+  return n;
+}
+const trunc = (s, n) => (s && s.length > n) ? s.slice(0, n - 1) + "…" : (s || "");
+function wrap(s, n, maxLines) {
+  const words = String(s || "").split(/\s+/).filter(Boolean), lines = [];
+  let cur = "";
+  for (const w of words) { if ((cur + " " + w).trim().length > n && cur) { lines.push(cur); cur = w; } else cur = (cur + " " + w).trim(); }
+  if (cur) lines.push(cur);
+  if (lines.length > maxLines) { lines.length = maxLines; lines[maxLines - 1] = trunc(lines[maxLines - 1] + " …", n); }
+  return lines;
+}
+const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+/* ---------- model ---------- */
+const SWITCHY = ["Main switch / ACB", "Circuit breaker – MCCB", "Circuit breaker – MCB", "RCBO / RCD", "Isolator / switch", "Fuse-switch", "Contactor", "Bus tie / coupler"];
+const METERISH = ["Power meter", "Current transformer (CT)"];
+const RIGHTLBL = ["ATS", "Manual changeover switch", "UPS", "Power meter", "Current transformer (CT)", "Indicator lights", "MEN link", "Motor", "Power factor correction", "Load bank connection", "Surge diverter"];
+function build(b) {
+  const items = new Map(), issues = [], notes = [];
+  b.items.forEach((x, i) => items.set(x.key, Object.assign({}, x, { id: x.key, order: parseFloat(x.order), row: i })));
+  const seenTag = new Map();
+  for (const it of items.values()) {
+    if (!it.type) issues.push([it.id, "has no type"]);
+    if (it.tag) { if (seenTag.has(it.tag)) issues.push([it.id, "ID “" + it.tag + "” is also used by another item"]); else seenTag.set(it.tag, it.id); }
+    if (it.inside && !items.has(it.inside)) it.inside = "";
+  }
+  const conns = b.conns.filter(c => items.has(c.from) && items.has(c.to) && c.from !== c.to);
+  const links = b.links.filter(l => items.has(l.from) && items.has(l.to) && l.from !== l.to);
+  const tb = {}, revs = [];
+  // meters drawn on cables
+  const meterOn = new Map(), skip = new Set();
+  for (const l of links) if (/meter/i.test(l.type) && METERISH.includes(items.get(l.from).type)) { meterOn.set(l.to, (meterOn.get(l.to) || []).concat(l.from)); skip.add(l.from); }
+  // primary tree
+  const parent = new Map(), kids = new Map(), extra = [], inConn = new Set(), tree = new Map();
+  const isAnc = (a, b) => { let x = a, n = 0; while (x && n++ < 999) { if (x === b) return true; x = parent.get(x); } return false; };
+  for (const c of conns) {
+    inConn.add(c.from); inConn.add(c.to);
+    if (!parent.has(c.to) && !isAnc(c.from, c.to)) { parent.set(c.to, c.from); tree.set(c.to, c); (kids.get(c.from) || kids.set(c.from, []).get(c.from)).push(c.to); }
+    else extra.push(c);
+  }
+  const byOrder = (a, b) => { const A = items.get(a), B = items.get(b); return (isNaN(A.order) ? 999 : A.order) - (isNaN(B.order) ? 999 : B.order) || A.row - B.row; };
+  for (const k of kids.values()) k.sort(byOrder);
+  const enclosures = new Set([...items.values()].map(i => i.inside).filter(x => x && items.has(x)));
+  const roots = [...items.keys()].filter(id => inConn.has(id) && !parent.has(id)).sort((a, b) => (/^Source/.test(items.get(b).type) - /^Source/.test(items.get(a).type)) || byOrder(a, b));
+  const linkOnly = new Map();
+  for (const l of links) { if (skip.has(l.from)) continue; if (!inConn.has(l.from) && inConn.has(l.to) && !linkOnly.has(l.from)) linkOnly.set(l.from, l.to); else if (!inConn.has(l.to) && inConn.has(l.from) && !linkOnly.has(l.to)) linkOnly.set(l.to, l.from); }
+  const loose = [...items.values()].filter(i => !inConn.has(i.id) && !skip.has(i.id) && !enclosures.has(i.id) && !linkOnly.has(i.id));
+  for (const r of roots) if (!/^Source/.test(items.get(r).type)) notes.push([r, "has no supply shown – add the incoming source or an off-sheet supply"]);
+  // changeover groups: two or more switches feeding the same item, each on its own supply chain
+  const incoming = new Map(), outCount = new Map();
+  for (const c of conns) { (incoming.get(c.to) || incoming.set(c.to, []).get(c.to)).push(c); outCount.set(c.from, (outCount.get(c.from) || 0) + 1); }
+  const groups = new Map(), used = new Set(), handled = new Set();
+  for (const [xid, list] of incoming) {
+    if (list.length < 2 || used.has(xid)) continue;
+    const virtual = ["ATS", "Manual changeover switch"].includes(items.get(xid).type);
+    const chains = [], fconns = [];
+    let anchorConn = null;
+    for (const c of list) {
+      const f = c.from;
+      if (virtual && parent.get(xid) === f && !used.has(f) && (outCount.get(f) !== 1 || (parent.has(f) && outCount.get(parent.get(f)) !== 1))) { anchorConn = c; continue; }
+      if ((!virtual && !SWITCHY.includes(items.get(f).type)) || used.has(f) || outCount.get(f) !== 1) continue;
+      const chain = [f]; let cur = f, ok = true, guard = 0;
+      while (parent.has(cur) && guard++ < 60) {
+        const pp = parent.get(cur);
+        if (pp === xid || used.has(pp) || outCount.get(pp) !== 1 || (incoming.get(cur) || []).length > 1) { ok = false; break; }
+        chain.unshift(pp); cur = pp;
+      }
+      if (ok && !chain.includes(xid) && !chains.some(ch => ch.some(n => chain.includes(n)))) { chains.push(chain); fconns.push(c); }
+    }
+    if (chains.length < (anchorConn ? 1 : 2)) continue;
+    const order = chains.map((ch, i) => i).sort((a, b) => roots.indexOf(chains[a][0]) - roots.indexOf(chains[b][0]));
+    const chains2 = order.map(i => chains[i]), fconns2 = order.map(i => fconns[i]);
+    chains.length = 0; chains.push(...chains2); fconns.length = 0; fconns.push(...fconns2);
+    if (anchorConn) { chains.unshift([]); fconns.unshift(anchorConn); }
+    const feeders = chains.map(ch => ch[ch.length - 1]);
+    const gid = "grp:" + xid;
+    const g = { id: gid, x: xid, chains, feeders, conns: fconns, ats: virtual ? xid : null, atsOther: [], key: false, virtual, down: virtual ? (kids.get(xid) || []) : [], anchor: anchorConn ? anchorConn.from : null };
+    const anchorIdx = anchorConn ? (kids.get(anchorConn.from) || []).indexOf(xid) : -1;
+    for (const ch of chains) for (const n of ch) used.add(n);
+    used.add(xid);
+    for (const c of fconns) {
+      if (parent.get(xid) === c.from) { parent.delete(xid); tree.delete(xid); const k = kids.get(c.from); if (k) k.splice(k.indexOf(xid), 1); }
+      const i = extra.indexOf(c); if (i >= 0) extra.splice(i, 1);
+    }
+    if (anchorConn) { const k = kids.get(anchorConn.from); k.splice(Math.max(0, anchorIdx), 0, gid); parent.set(gid, anchorConn.from); tree.set(gid, anchorConn); }
+    links.forEach((l, i) => {
+      const fa = feeders.includes(l.from), fb = feeders.includes(l.to);
+      if (fa && fb && /interlock/i.test(l.type)) { handled.add(i); if (/key/i.test(l.type)) g.key = true; }
+    });
+    if (!virtual) links.forEach((l, i) => {
+      if (!/ats/i.test(l.type)) return;
+      const [a, b] = feeders.includes(l.to) ? [l.from, l.to] : feeders.includes(l.from) ? [l.to, l.from] : [null, null];
+      if (a && (!g.ats || g.ats === a)) { g.ats = a; handled.add(i); }
+    });
+    if (g.ats) links.forEach((l, i) => {
+      if (handled.has(i) || !/ats|control/i.test(l.type)) return;
+      const other = l.from === g.ats ? l.to : l.to === g.ats ? l.from : null;
+      if (other && !feeders.includes(other)) { g.atsOther.push(other); handled.add(i); }
+    });
+    if (g.ats) { linkOnly.delete(g.ats); if (!virtual) used.add(g.ats); }
+    const at = Math.min(...chains.map(ch => roots.indexOf(ch[0])).filter(i => i >= 0));
+    for (const ch of chains) { const i = roots.indexOf(ch[0]); if (i >= 0) roots[i] = null; }
+    if (!anchorConn) roots.splice(isFinite(at) ? at : roots.length, 0, gid);
+    groups.set(gid, g);
+  }
+  for (let i = roots.length - 1; i >= 0; i--) if (roots[i] === null) roots.splice(i, 1);
+  const loose2 = loose.filter(i => ![...groups.values()].some(g => g.ats === i.id));
+  const essential = new Set(), q = [...items.values()].filter(i => /Generator|Battery/.test(i.type)).map(i => i.id);
+  while (q.length) { const id = q.shift(); if (essential.has(id)) continue; essential.add(id); for (const c of conns) if (c.from === id) q.push(c.to); }
+  const cableRef = new Map(); let refN = 0; for (const c of conns) if (cableText(c)) cableRef.set(c, ++refN);
+  const levelOf = new Map();
+  const effLevel = (id, d = 0) => { if (levelOf.has(id)) return levelOf.get(id); const it = items.get(id); let v = it && it.level ? it.level.trim() : ""; if (!v && it && it.inside && items.has(it.inside) && d < 60) v = effLevel(it.inside, d + 1); if (!v && d < 60) { const p = parent.get(id); if (p) v = effLevel(p, d + 1); else { const g = [...groups.values()].find(g => g.x === id || (g.down || []).includes(id)); if (g && g.anchor) v = effLevel(g.anchor, d + 1); } } levelOf.set(id, v); return v; };
+  for (const id of items.keys()) effLevel(id);
+  const given = String((b.title && b.title.levels) || "").split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+  const found = [...new Set([...levelOf.values()].filter(Boolean))];
+  const levels = given.filter(l => found.some(f => f.toLowerCase() === l.toLowerCase())).concat(found.filter(f => !given.some(l => l.toLowerCase() === f.toLowerCase())).sort((a, b2) => levelRank(a) - levelRank(b2)));
+  const levelIdx = new Map(); levels.forEach((l, i) => levelIdx.set(l.toLowerCase(), i));
+  return { items, conns, links, tb, revs, parent, kids, tree, extra, roots, loose: loose2, essential, cableRef, levelOf, levels, levelIdx, enclosures, meterOn, skip, linkOnly, groups, handled, issues, notes };
+}
+
+/* ---------- symbol sizes ---------- */
+function dims(it, nKids) {
+  const t = it.type;
+  if (t === "Switchboard / DB" && THEME.board === "bar") return { w: 190, h: 30 };
+  if (t === "Busbar") return { w: 120, h: 8 };
+  if (SWITCHY.includes(t)) return { w: 200, h: 62 };
+  if (t === "Fuse") return { w: 200, h: 46 };
+  if (/^Source/.test(t)) return { w: 190, h: 74 };
+  if (t === "Earth") return { w: 90, h: 30 };
+  if (t === "Surge diverter") return { w: 170, h: 52 };
+  if (t === "Power meter") return { w: 170, h: 44 };
+  if (t === "ATS" || t === "Manual changeover switch") return { w: 200, h: 62 };
+  if (t === "UPS") return { w: 190, h: 50 };
+  if (t === "Current transformer (CT)") return { w: 170, h: 40 };
+  if (t === "Indicator lights") return { w: 190, h: 44 };
+  if (t === "MEN link") return { w: 130, h: 44 };
+  if (t === "Motor") return { w: 170, h: 46 };
+  if (t === "Power factor correction") return { w: 170, h: 44 };
+  if (t === "Load bank connection") return { w: 190, h: 44 };
+  return { w: 190, h: 64 };
+}
+let GAP = 18, CABLE_GAP = 100, INT_GAP = 44;
+const THEMES = {
+  standard: { name: "Standard", font: "'Barlow Condensed', Barlow, sans-serif", wire: 1.4, board: "box", boardFill: "#d4d6d8", boardText: "#111", stack: false, refs: false, colour: false, enc: "#777", encDash: "6 4" },
+  asbuilt: { name: "As-built schematic", font: "Arial, Helvetica, sans-serif", wire: 1, board: "bar", boardFill: "#111", boardText: "#111", stack: true, refs: true, colour: false, enc: "#333", encDash: "16 4 3 4" },
+  colour: { name: "Colour-coded essential", font: "'Barlow Condensed', Barlow, sans-serif", wire: 1.6, board: "box", boardFill: "#eef1f6", boardText: "#111", stack: false, refs: false, colour: true, enc: "#6b7a90", encDash: "6 4" },
+  bold: { name: "Bold presentation", font: "Barlow, Arial, sans-serif", wire: 2.2, board: "box", boardFill: "#1f2d3d", boardText: "#ffffff", stack: false, refs: false, colour: false, enc: "#1f2d3d", encDash: "8 5" }
+};
+const LAYOUTS = { standard: { name: "Standard (top down)", gap: 18, cable: 100, int: 44 }, compact: { name: "Compact", gap: 8, cable: 78, int: 34 }, riser: { name: "Riser – bottom up by level", gap: 18, cable: 100, int: 44, riser: true } };
+let THEME = THEMES.standard, LAY = LAYOUTS.standard;
+const ESS = "#c62828";
+function levelRank(s) {
+  const t = String(s).toLowerCase().trim(), n = parseInt((t.match(/\d+/) || ["0"])[0], 10);
+  if (/basement|^b\d*$|lower ground|^lg/.test(t)) return -10 - n;
+  if (/^g$|ground|^gf$/.test(t)) return 0;
+  if (/roof|plant deck/.test(t)) return 1000;
+  if (/\d/.test(t)) return n;
+  return 500;
+}
+function encOf(m, id) { const it = m.items.get(id); if (!it) return ""; return it.inside || (m.enclosures.has(id) ? id : ""); }
+// a meter on a feed that leaves one outline for another sits next to the outline it is mounted in
+function meterNearParent(m, parentId, childId, meterId) { const mi = m.items.get(meterId); return encOf(m, parentId) !== encOf(m, childId) && mi && mi.inside && mi.inside !== encOf(m, childId); }
+function isThreeLine(c) {
+  if (!c) return false;
+  if (parseFloat(c.sets) > 1) return true;
+  if (/^(3|4) x 1-core$|^4-core$|^3C\+E$|^4C\+E$/i.test(c.cores || "")) return true;
+  const o = c.over || "";
+  return /\b\d+\s*x\s*\d+\s*x?\s*1\s*-?\s*core|\b[34]\s*x\s*1\s*-?\s*core|\b4\s*-?\s*core|\b[34]\s*C\s*\+\s*E|\b[34]\s*C\b|\b3\s*-?\s*ph|three[\s-]*phase|\b[2-9]\s*x\s*\d+\s*(mm|sq)/i.test(o);
+}
+function ticks(g, x, y, n) {
+  let d = "";
+  for (let i = 0; i < n; i++) d += `M${x - 6} ${y + i * 5 + 4}l12 -7`;
+  el("path", { d, "stroke-width": 1.2 }, null, g);
+}
+const rightEdge = (it, p) => p.x1 !== undefined ? p.x1 : p.x + ((SWITCHY.includes(it.type) || it.type === "Fuse" || RIGHTLBL.includes(it.type)) ? 165 : /^Source/.test(it.type) ? 175 : p.d.w / 2);
+function cableText(c) {
+  if (!c) return "";
+  if (c.over) return c.over;
+  if (/busbar|internal/i.test(c.ins)) return "";
+  const parts = [];
+  let core = c.cores || "";
+  if (c.sets && c.sets !== "1") core = c.sets + " x " + (core.replace(/^(\d) x /, "$1 x ") || "");
+  if (core) parts.push(core.trim());
+  if (c.size) parts.push(c.size + "mm²");
+  if (c.cond) parts.push(c.cond === "Copper" ? "Cu" : c.cond === "Aluminium" ? "Al" : c.cond);
+  if (c.ins && !/not shown/i.test(c.ins)) parts.push(c.ins);
+  return parts.join(" ");
+}
+
+/* ---------- layout ---------- */
+function layout(m) {
+  if (!(LAY.riser && m.levels.length)) return layoutOnce(m, null);
+  let bandTop = m.levels.map(() => 60), L = null;
+  for (let it = 0; it < 6; it++) {
+    L = layoutOnce(m, bandTop);
+    const bottom = m.levels.map(() => -1e9);
+    for (const [id, p] of L.pos) { if (p.loose) continue; const li = m.levelIdx.get((m.levelOf.get(id) || "").toLowerCase()); if (li === undefined) continue; bottom[li] = Math.max(bottom[li], p.y + p.d.h + 40); }
+    const nb = bandTop.slice(); let acc = 60;
+    for (let i = 0; i < nb.length; i++) { nb[i] = Math.max(bandTop[i], acc); acc = Math.max(acc, bottom[i] > -1e9 ? bottom[i] + 50 : nb[i] + 70); }
+    if (nb.every((v, i) => Math.abs(v - bandTop[i]) < 1)) break;
+    bandTop = nb;
+  }
+  L.bandTop = bandTop;
+  return L;
+}
+function layoutOnce(m, bandTop) {
+  const lt = (id, y) => { if (!bandTop) return y; const li = m.levelIdx.get((m.levelOf.get(id) || "").toLowerCase()); return li === undefined ? y : Math.max(y, bandTop[li]); };
+  const pos = new Map(), widthOf = new Map(), gpos = new Map();
+  const seen = new Set();
+  const CH_GAP = 60;
+  function w(id) {
+    if (widthOf.has(id)) return widthOf.get(id);
+    if (seen.has(id)) return 0; seen.add(id);
+    if (m.groups.has(id)) {
+      const g = m.groups.get(id);
+      g.cw = g.chains.map(ch => ch.length ? Math.max(...ch.map(n => dims(m.items.get(n)).w)) : 200);
+      g.sumC = g.cw.reduce((s, v) => s + v + CH_GAP, -CH_GAP) + (g.ats ? 110 : 0);
+      g.downW = g.virtual ? g.down.reduce((s, k) => s + w(k) + GAP, -GAP) : w(g.x);
+      const v = Math.max(g.sumC, g.downW);
+      widthOf.set(id, v); return v;
+    }
+    const d = dims(m.items.get(id)), ks = m.kids.get(id) || [];
+    const sum = ks.reduce((s, k) => s + w(k) + GAP, -GAP);
+    const v = Math.max(d.w, ks.length ? sum : 0);
+    widthOf.set(id, v); return v;
+  }
+  function place(id, left, top) {
+    if (m.groups.has(id)) {
+      const g = m.groups.get(id), W = widthOf.get(id);
+      let maxAbove = 0;
+      const ys = g.chains.map((ch, j) => {
+        const out = []; let y = top;
+        const n = g.virtual ? ch.length : ch.length - 1;
+        for (let i = 0; i < n; i++) {
+          out.push(y);
+          const ec = i < ch.length - 1 ? m.tree.get(ch[i + 1]) : g.conns[j];
+          y += dims(m.items.get(ch[i])).h + (cableText(ec) ? CABLE_GAP : INT_GAP) + (i < ch.length - 1 && m.meterOn.has(ch[i + 1]) ? 16 : 0);
+        }
+        maxAbove = Math.max(maxAbove, y - top); return out;
+      });
+      const sy = top + maxAbove;
+      let x = left + (W - g.sumC) / 2;
+      g.chains.forEach((ch, j) => {
+        const cx = x + g.cw[j] / 2;
+        ch.forEach((n, i) => { const last = !g.virtual && i === ch.length - 1; pos.set(n, { x: cx, y: last ? sy : ys[j][i], d: dims(m.items.get(n)), labelBelow: last }); });
+        if (g.virtual) (g.vsw || (g.vsw = []))[j] = cx;
+        x += g.cw[j] + CH_GAP;
+      });
+      g.switchY = sy; g.joinY = sy + 62 + 58;
+      if (g.virtual) gpos.set(id, { x: g.vsw[0], y: sy, d: { w: 200, h: 62 } });
+      const lastX = g.virtual ? g.vsw[g.vsw.length - 1] : pos.get(g.feeders[g.feeders.length - 1]).x;
+      if (g.ats && !pos.has(g.ats)) pos.set(g.ats, { x: lastX + 80, y: sy + 22, d: { w: 56, h: 22 }, atsBox: true });
+      if (g.virtual) {
+        const anyCab = g.down.some(k => cableText(m.tree.get(k))), anyM = g.down.some(k => m.meterOn.has(k));
+        const intoOutline = g.down.some(k => encOf(m, k) && encOf(m, k) !== encOf(m, g.x));
+        const dTop = g.joinY + 34 + (anyM ? 26 : 0) + (anyCab ? 60 : 0) + (intoOutline ? 48 : 0);
+        let dx = left + (W - g.downW) / 2;
+        for (const k of g.down) { place(k, dx, lt(k, dTop)); dx += widthOf.get(k) + GAP; }
+        return;
+      }
+      const xTop = g.joinY + 34 + (m.meterOn.has(g.x) ? 26 : 0) + (cableText(g.conns[0]) ? 60 : 0);
+      place(g.x, left + (W - widthOf.get(g.x)) / 2, lt(g.x, xTop));
+      return;
+    }
+    const it = m.items.get(id), d = dims(it), ks = m.kids.get(id) || [], W = widthOf.get(id);
+    let cx = left + W / 2;
+    const anyCable = ks.some(k => cableText(m.tree.get(k)));
+    let ctop = top + d.h + (anyCable ? CABLE_GAP : INT_GAP) + (ks.some(k => m.meterOn.has(k)) ? 16 : 0);
+    if (ks.some(k => encOf(m, k) !== encOf(m, id))) ctop = Math.max(ctop, top + d.h + 72 + (ks.some(k => m.meterOn.has(k)) ? 40 : 0) + (anyCable ? 40 : 0));
+    if (ks.length) {
+      const sum = ks.reduce((s, k) => s + widthOf.get(k) + GAP, -GAP);
+      let x = left + (W - sum) / 2;
+      const xs = [];
+      for (const k of ks) { place(k, x, lt(k, ctop)); xs.push((pos.get(k) || gpos.get(k)).x); x += widthOf.get(k) + GAP; }
+      cx = (xs[0] + xs[xs.length - 1]) / 2;
+      if (it.type === "Busbar") pos.set(id, { x: cx, y: top, d: { w: Math.max(120, xs[xs.length - 1] - xs[0] + 60), h: d.h }, x0: xs[0] - 30, x1: xs[xs.length - 1] + 30 });
+    }
+    if (!pos.has(id)) pos.set(id, { x: cx, y: top, d });
+  }
+  let x = bandTop ? 140 : 40;
+  const top0 = 60;
+  for (const r of m.roots) { w(r); place(r, x, lt(r, top0)); x += widthOf.get(r) + 60; }
+  // push anything that hangs inside an outline it doesn't belong to below that outline
+  const encChain = id => { const out = []; let it = m.items.get(id), g = 0; if (m.enclosures.has(id)) out.push(id); while (it && it.inside && g++ < 20) { out.push(it.inside); it = m.items.get(it.inside); } return out; };
+  function shiftTree(id, dy, seen) {
+    if (seen.has(id)) return; seen.add(id);
+    const g = m.groups.get(id);
+    if (g) {
+      g.switchY += dy; g.joinY += dy;
+      const gp = gpos.get(id); if (gp) gp.y += dy;
+      for (const ch of g.chains) for (const n of ch) { const p = pos.get(n); if (p && !seen.has(n)) { seen.add(n); p.y += dy; } }
+      if (g.ats && pos.has(g.ats) && !seen.has(g.ats)) { seen.add(g.ats); pos.get(g.ats).y += dy; }
+      if (g.virtual) for (const k of g.down) shiftTree(k, dy, seen); else shiftTree(g.x, dy, seen);
+      return;
+    }
+    const p = pos.get(id); if (p) p.y += dy;
+    for (const k of (m.kids.get(id) || [])) shiftTree(k, dy, seen);
+  }
+  for (let iter = 0; iter < 8; iter++) {
+    let moved = false;
+    for (const e of m.enclosures) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, n = 0;
+      for (const [id, p] of pos) {
+        if (!encChain(id).includes(e)) continue;
+        const it = m.items.get(id); n++;
+        x0 = Math.min(x0, p.x0 ?? p.x - 40); x1 = Math.max(x1, rightEdge(it, p)); y0 = Math.min(y0, p.y - (it.type === "Busbar" ? 16 : 0)); y1 = Math.max(y1, p.y + p.d.h);
+      }
+      for (const [k, ms] of m.meterOn) { const q = pos.get(k); if (!q) continue; for (const mid of ms) if ((m.items.get(mid).inside || "") === e) { const par = m.parent.get(k), pp = par && pos.get(par); const my = pp && meterNearParent(m, par, k, mid) ? pp.y + pp.d.h + 42 : q.y - 22; y1 = Math.max(y1, my + 12); y0 = Math.min(y0, my - 12); } }
+      if (!n) continue;
+      const r = { x0: x0 - 14, y0: y0 - (m.items.get(e).loc ? 40 : 26), x1: x1 + 14, y1: y1 + 10 };
+      for (const [id, p] of pos) {
+        const par = m.parent.get(id);
+        if (p.loose || encChain(id).includes(e) || !par || !(encChain(par).includes(e) || (m.groups.has(par) && encChain(m.groups.get(par).x).includes(e)))) continue;
+        const it = m.items.get(id), px0 = p.x0 ?? p.x - 40, px1 = rightEdge(it, p);
+        if (p.y < r.y0 || p.y > r.y1 + 6 || px1 < r.x0 || px0 > r.x1) continue;
+        const dy = r.y1 + 14 + (m.enclosures.has(id) ? 12 : 0) + (encChain(id).some(x => x !== id) ? 36 : 0) - p.y;
+        if (dy > 0) { shiftTree(id, dy, new Set()); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+  // a supply that feeds a changeover inside an outline, but isn't mounted in it, sits above that outline
+  for (const [gid, g] of m.groups) {
+    const E = encOf(m, g.x); if (!E) continue;
+    let ey = 1e9;
+    for (const [id, p] of pos) if (!p.loose && encChain(id).includes(E)) ey = Math.min(ey, p.y);
+    if (ey >= 1e9) continue;
+    const etop = ey - (m.items.get(E).loc ? 40 : 26);
+    for (const ch of g.chains) {
+      if (!ch.length || m.parent.has(ch[0]) || ch.some(n => encChain(n).includes(E))) continue;
+      const ps = ch.map(n => pos.get(n)).filter(Boolean); if (!ps.length) continue;
+      const bottom = Math.max(...ps.map(p => p.y + p.d.h)), topY = Math.min(...ps.map(p => p.y));
+      if (bottom < etop) continue;
+      const dy = Math.max(etop - 70 - bottom, 40 - topY);
+      if (dy >= 0) continue;
+      // only when the new spot and the cable down to the changeover are clear
+      const gx = ps[0].x, y0 = topY + dy, y1 = g.switchY, own = new Set([...ch, g.x, ...g.chains.flat()]);
+      let blocked = false;
+      for (const [id, p] of pos) {
+        if (own.has(id) || p.loose) continue;
+        const it = m.items.get(id); if (!it) continue;
+        const px0 = it.type === "Busbar" ? (p.x0 ?? p.x - 60) : p.x - 45, px1 = it.type === "Busbar" ? (p.x1 ?? p.x + 60) : rightEdge(it, p) + 10;
+        const boxHit = ps.some(q => px1 > q.x - 45 && px0 < rightEdge(m.items.get(ch[ps.indexOf(q)]), q) + 10 && p.y + p.d.h > q.y + dy - 20 && p.y < q.y + dy + q.d.h + 20);
+        const lineHit = gx >= px0 && gx <= px1 && p.y + p.d.h > y0 && p.y < y1;
+        if (boxHit || lineHit) { blocked = true; break; }
+      }
+      if (!blocked) for (const p of ps) p.y += dy;
+    }
+  }
+  for (const [id, tgt] of m.linkOnly) {
+    const t = pos.get(tgt); if (!t || pos.has(id)) continue;
+    pos.set(id, { x: t.x - 120, y: t.y + (t.d.h > 30 ? t.d.h / 2 - 15 : -40), d: { w: 80, h: 30 }, small: true });
+  }
+  let maxY = 0, maxX = x;
+  for (const [id, p] of pos) { maxY = Math.max(maxY, p.y + p.d.h + 60); maxX = Math.max(maxX, rightEdge(m.items.get(id), p) + 30); }
+  // loose items strip
+  let looseY = null;
+  if (m.loose.length) {
+    looseY = maxY + 50; let lx = 40, row = 0;
+    const rowW = Math.max(maxX, 900);
+    for (const it of m.loose) {
+      const d = dims(it); const bw = Math.max(d.w, 150);
+      if (lx + bw > rowW && lx > 40) { lx = 40; row++; }
+      if (pos.has(it.id)) continue;
+      pos.set(it.id, { x: lx + bw / 2, y: looseY + 50 + row * 120, d: it.type === "Busbar" ? { w: 140, h: 8 } : d, loose: true });
+      lx += bw + 24;
+    }
+    for (const [id, p] of pos) { maxY = Math.max(maxY, p.y + p.d.h + 60); maxX = Math.max(maxX, rightEdge(m.items.get(id), p) + 30); }
+  }
+  return { pos, gpos, W: Math.max(maxX, 700), H: maxY + 150, looseY };
+}
+
+function drawSVG(m, opts) {
+  opts = opts || {};
+  THEME = THEMES[opts.theme] || THEMES.standard; LAY = LAYOUTS[opts.layout] || LAYOUTS.standard;
+  GAP = LAY.gap; CABLE_GAP = LAY.cable; INT_GAP = LAY.int;
+  const L = layout(opts.print ? Object.assign({}, m, { loose: [] }) : m), pos = L.pos;
+  const svg = el("svg", { xmlns: NS, viewBox: "0 0 " + L.W + " " + L.H, "font-family": THEME.font, "font-size": 12, fill: "#111", stroke: "none" });
+  const gEnc = el("g", {}, null, svg), gWire = el("g", { stroke: "#111", "stroke-width": THEME.wire, fill: "none" }, null, svg), gSym = el("g", {}, null, svg), gTxt = el("g", { stroke: "#ffffff", "stroke-width": 3.5, "stroke-linejoin": "round", "paint-order": "stroke" }, null, svg);
+  if (!m.roots.length && !m.loose.length && !opts.print) {
+    el("text", { x: 40, y: 80, "font-size": 18 }, "Empty board – tap “Add item” to start with a supply.", gTxt);
+  }
+  if (!opts.print) for (const k of [opts.sel, opts.from]) {
+    const p = k && pos.get(k); if (!p) continue;
+    const it = m.items.get(k), x0 = p.x0 ?? p.x - 34, x1 = p.x1 ?? Math.min(rightEdge(it, p), p.x + 170);
+    el("rect", { x: x0 - 6, y: p.y - 8, width: x1 - x0 + 12, height: p.d.h + 16, rx: 6, fill: k === opts.from ? "#ffe2cc" : "#ffeadb", stroke: "#e8590c", "stroke-width": 2 }, null, gEnc);
+  }
+  const meterBox = new Map();
+  const wc = id => THEME.colour && m.essential.has(id) ? ESS : null;
+  function refCircle(x, y, c) {
+    const n = m.cableRef.get(c); if (!n) return;
+    el("circle", { cx: x + 15, cy: y, r: 8, fill: "#fff", stroke: "#111", "stroke-width": 1 }, null, gSym);
+    el("text", { x: x + 15, y: y + 3.5, "text-anchor": "middle", "font-size": 9.5, stroke: "none" }, String(n), gSym);
+  }
+  function meterSym(lx, my, side, mi) {
+    const name = trunc(mi.name || mi.tag || (mi.type === "Power meter" ? "Meter" : "CT"), 26), tw = name.length * 5.6;
+    if (mi.type === "Current transformer (CT)") {
+      el("circle", { cx: lx, cy: my - 4, r: 6, fill: "none", stroke: "#111", "stroke-width": 1.2 }, null, gSym);
+      el("circle", { cx: lx, cy: my + 4, r: 6, fill: "none", stroke: "#111", "stroke-width": 1.2 }, null, gSym);
+      el("text", { x: lx + side * 13, y: my + 4, "text-anchor": side < 0 ? "end" : "start", "font-size": 11 }, name, gTxt);
+      meterBox.set(mi.id, side < 0 ? { x0: lx - 15 - tw, x1: lx + 8, y0: my - 12, y1: my + 12 } : { x0: lx - 8, x1: lx + 15 + tw, y0: my - 12, y1: my + 12 });
+      return;
+    }
+    const cx = lx + side * 26;
+    el("circle", { cx, cy: my, r: 9, fill: "#fff", stroke: "#111" }, null, gSym);
+    el("text", { x: cx, y: my + 4, "text-anchor": "middle", "font-weight": 700, "font-size": 11 }, "M", gSym);
+    el("path", { d: `M${lx} ${my}H${cx - side * 9}`, "stroke-dasharray": "2 2", "stroke-width": 1 }, null, gWire);
+    el("text", { x: lx + side * 40, y: my + 4, "text-anchor": side < 0 ? "end" : "start", "font-size": 11 }, name, gTxt);
+    meterBox.set(mi.id, side < 0 ? { x0: lx - 44 - tw, x1: lx + 2, y0: my - 12, y1: my + 12 } : { x0: lx - 2, x1: lx + 44 + tw, y0: my - 12, y1: my + 12 });
+  }
+  // tree wires
+  const groupDown = new Set();
+  for (const g of m.groups.values()) if (g.virtual) for (const k of g.down) groupDown.add(k);
+  for (const [child, c] of m.tree) {
+    if (groupDown.has(child)) continue;
+    const p = pos.get(m.parent.get(child)), q = pos.get(child) || L.gpos.get(child); if (!p || !q) continue;
+    const dash = /dash/i.test(c.style) ? "7 5" : null;
+    const top = q.y, ct = cableText(c);
+    let startY;
+    const col = wc(c.from);
+    if (m.items.get(c.from).type === "Busbar") { startY = p.y + p.d.h / 2; el("path", { d: `M${q.x} ${startY}V${top}`, "stroke-dasharray": dash, stroke: col, "stroke-width": col ? THEME.wire + 0.8 : null }, null, gWire); }
+    else {
+      startY = p.y + p.d.h; const mid = startY + 16;
+      el("path", { d: p.x === q.x ? `M${p.x} ${startY}V${top}` : `M${p.x} ${startY}V${mid}H${q.x}V${top}`, "stroke-dasharray": dash, stroke: col, "stroke-width": col ? THEME.wire + 0.8 : null }, null, gWire);
+      startY = mid;
+    }
+    if (THEME.refs && ct) {
+      const yy = startY + Math.max(14, (top - startY) / 2);
+      ticks(gWire, q.x, yy - 18, isThreeLine(c) ? 3 : 1); refCircle(q.x, yy, c);
+      if (c.label) el("text", { x: q.x + 27, y: yy + 4, "font-size": 11, fill: "#a33b00" }, c.label, gTxt);
+    } else if (ct || c.label) {
+      const lines = wrap(ct, 24, 3); if (c.label) lines.push(c.label);
+      const span = top - startY, y = startY + Math.max(12, span / 2 - lines.length * 7 + 10);
+      lines.forEach((t, i) => el("text", { x: q.x + 7, y: y + i * 13, "font-size": 11, fill: i === lines.length - 1 && c.label ? "#a33b00" : "#222" }, t, gTxt));
+      if (ct) ticks(gWire, q.x, y - 22, isThreeLine(c) ? 3 : 1);
+    }
+    for (const mid of (m.meterOn.get(child) || [])) meterSym(q.x, meterNearParent(m, m.parent.get(child), child, mid) ? startY + 26 : top - 22, -1, m.items.get(mid));
+
+  }
+  // extra supplies
+  for (const c of m.extra) {
+    const p = pos.get(c.from), q = pos.get(c.to); if (!p || !q) continue;
+    const sy = p.y + p.d.h, ty = q.y, qx = q.x + 14;
+    const d = `M${p.x + 10} ${sy}C${p.x + 10} ${sy + 80} ${qx} ${ty - 80} ${qx} ${ty}`;
+    el("path", { d, stroke: wc(c.from) || (THEME.colour ? "#111" : "#1f4fbf"), "stroke-dasharray": /dash/i.test(c.style) ? "7 5" : null }, null, gWire);
+    if (cableText(c)) { const tg = el("g", { stroke: "#1f4fbf" }, null, gWire); ticks(tg, qx, ty - 26, isThreeLine(c) ? 3 : 1); }
+    const t = [cableText(c), c.label].filter(Boolean).join(" · ");
+    if (t) el("text", { x: qx + 6, y: ty - 10, "font-size": 11, fill: "#1f4fbf" }, trunc(t, 34), gTxt);
+  }
+  // changeover groups
+  function vRun(x, y0, y1, c, meters, col) {
+    el("path", { d: `M${x} ${y0}V${y1}`, "stroke-dasharray": c && /dash/i.test(c.style) ? "7 5" : null, stroke: col || (c && wc(c.from)) }, null, gWire);
+    const ct = cableText(c);
+    if (THEME.refs && ct) { const yy = y0 + Math.max(14, (y1 - y0) / 2); ticks(gWire, x, yy - 18, isThreeLine(c) ? 3 : 1); refCircle(x, yy, c); }
+    else if (ct || (c && c.label)) {
+      const lines = ct ? wrap(ct, 24, 3) : []; if (c.label) lines.push(c.label);
+      const ly = y0 + 30;
+      lines.forEach((t, i) => el("text", { x: x + 7, y: ly + i * 13, "font-size": 11, fill: c.label && i === lines.length - 1 ? "#a33b00" : "#222" }, t, gTxt));
+      if (ct) ticks(gWire, x, ly - 22, isThreeLine(c) ? 3 : 1);
+    }
+    for (const mid of (meters || [])) meterSym(x, y1 - 22, 1, m.items.get(mid));
+
+  }
+  for (const g of m.groups.values()) {
+    let fs;
+    if (g.virtual) {
+      const isGen = ch => ch.length > 0 && /Generator|Solar|Battery/.test(m.items.get(ch[0]).type);
+      const isAts = m.items.get(g.x).type === "ATS";
+      let ncIdx = isAts ? g.chains.findIndex(ch => !isGen(ch)) : 0; if (ncIdx < 0) ncIdx = 0;
+      fs = g.vsw.map((x, j) => ({ x, y: g.switchY, d: { h: 62 }, bo: j === ncIdx ? 5 : -7 }));
+      g.chains.forEach((ch, j) => {
+        const e = ch.length ? pos.get(ch[ch.length - 1]) : null;
+        if (e) vRun(fs[j].x, e.y + e.d.h, g.switchY, g.conns[j], null);
+        const x = fs[j].x, y = g.switchY;
+        if (j === ncIdx) {
+          // normally closed: blade crosses the fixed-contact stub
+          el("path", { d: `M${x} ${y}V${y + 20}H${x + 9}M${x} ${y + 44}V${y + 62}M${x} ${y + 44}L${x + 12} ${y + 16}` }, null, gWire);
+        } else {
+          el("path", { d: `M${x} ${y}V${y + 20}M${x} ${y + 44}V${y + 62}M${x} ${y + 44}L${x - 14} ${y + 22}M${x - 6} ${y + 20}H${x + 6}` }, null, gWire);
+        }
+      });
+    } else fs = g.feeders.map(id => pos.get(id));
+    if (fs.some(f => !f)) continue;
+    const targets = g.virtual ? g.down.map(k => [pos.get(k), m.tree.get(k), m.meterOn.get(k)]) : [[pos.get(g.x), g.conns[0], m.meterOn.get(g.x)]];
+    if (targets.some(t => !t[0])) continue;
+    const jy = g.joinY;
+    const gc = wc(g.x);
+    fs.forEach((f, j) => el("path", { d: `M${f.x} ${f.y + f.d.h}V${jy}`, stroke: g.virtual ? (wc((g.chains[j] || [])[0]) || gc) : gc }, null, gWire));
+    const xs = fs.map(f => f.x).concat(targets.map(t => t[0].x));
+    el("path", { d: `M${Math.min(...xs)} ${jy}H${Math.max(...xs)}`, stroke: gc }, null, gWire);
+    for (const [T, c, ms] of targets) { vRun(T.x, jy, T.y, c, ms, gc); el("circle", { cx: T.x, cy: jy, r: 2.5, fill: "#111" }, null, gSym); }
+    for (let i = 0; i < fs.length - 1; i++) {
+      const a = fs[i], b = fs[i + 1], by = a.y + 33, ax = a.x + (a.bo ?? -7), bx = b.x + (b.bo ?? -7), mx = (ax + bx) / 2;
+      el("path", { d: `M${ax} ${by}H${bx}`, "stroke-width": 1.1 }, null, gWire);
+      if (g.key) {
+        el("rect", { x: mx - 18, y: by - 9, width: 36, height: 16, fill: "#fff", stroke: "#111", "stroke-width": 1 }, null, gSym);
+        el("text", { x: mx, y: by + 3, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, "KEY", gSym);
+      } else el("path", { d: `M${mx - 9} ${by + 7}L${mx} ${by - 9}L${mx + 9} ${by + 7}Z`, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gSym);
+    }
+    if (g.ats) {
+      const A = pos.get(g.ats), lf = fs[fs.length - 1];
+      if (A) {
+        el("path", { d: `M${lf.x + (lf.bo ?? -7)} ${lf.y + 33}H${A.x - 28}`, "stroke-width": 1.1 }, null, gWire);
+        for (const t of g.atsOther) {
+          const T = pos.get(t); if (!T) continue;
+          const rx = Math.max(A.x + 50, T.x + 120), ty = T.y + Math.min(30, T.d.h / 2);
+          el("path", { d: `M${A.x + 28} ${A.y + 11}H${rx}V${ty}H${T.x + 30}`, "stroke-width": 1.1 }, null, gWire);
+        }
+      }
+    }
+  }
+  const obst = [];
+  for (const [id, p] of pos) { if (p.loose) continue; const it = m.items.get(id); if (it.type === "Busbar") obst.push({ id, x0: p.x0 ?? p.x - 60, x1: p.x1 ?? p.x + 60, y0: p.y, y1: p.y + p.d.h }); else obst.push({ id, x0: p.x - 16, x1: p.x + 16, y0: p.y, y1: p.y + p.d.h }); }
+  for (const [child] of m.tree) { const P = pos.get(m.parent.get(child)), Q = pos.get(child) || L.gpos.get(child); if (P && Q) obst.push({ id: child, x0: Q.x - 1, x1: Q.x + 1, y0: P.y + P.d.h, y1: Q.y }); }
+  function crossings(pts, skip) {
+    let n = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const sx0 = Math.min(pts[i][0], pts[i + 1][0]), sx1 = Math.max(pts[i][0], pts[i + 1][0]), sy0 = Math.min(pts[i][1], pts[i + 1][1]), sy1 = Math.max(pts[i][1], pts[i + 1][1]);
+      for (const o of obst) if (!skip.includes(o.id) && sx0 <= o.x1 && sx1 >= o.x0 && sy0 <= o.y1 && sy1 >= o.y0) n++;
+    }
+    return n + (pts.length - 2) * 0.1;
+  }
+  // other links
+  for (const [li2, l] of m.links.entries()) {
+    if (m.handled.has(li2)) continue;
+    if (m.skip.has(l.from) && /meter/i.test(l.type)) continue;
+    const a = pos.get(l.from), b = pos.get(l.to); if (!a || !b) continue;
+    const ia = m.items.get(l.from), ib = m.items.get(l.to);
+    const sw = (it, p) => SWITCHY.includes(it.type) ? { x: p.x - 7, y: p.y + 33 } : { x: p.x, y: p.y + p.d.h / 2 };
+    const A = sw(ia, a), B = sw(ib, b);
+    let pts;
+    if (Math.abs(A.y - B.y) < 6) pts = [[A.x, A.y], [B.x, A.y]];
+    else {
+      const [U, D, dp] = A.y < B.y ? [A, B, b] : [B, A, a];
+      const side = U.x < D.x ? -1 : 1, sideX = D.x + side * (dp.d.w > 60 ? Math.min(dp.d.w / 2, 40) : 16);
+      const cands = [
+        [[U.x, U.y], [D.x, U.y], [D.x, dp.y - 2]],
+        [[U.x, U.y], [U.x, D.y], [sideX, D.y]],
+        [[U.x, U.y], [(U.x + D.x) / 2, U.y], [(U.x + D.x) / 2, D.y], [sideX, D.y]]];
+      let best = null, bestN = 1e9;
+      for (const c of cands) { const n = crossings(c, [l.from, l.to]); if (n < bestN) { bestN = n; best = c; } }
+      pts = best;
+    }
+    const d = "M" + pts.map(q => q[0] + " " + q[1]).join("L");
+    const mx = (pts[0][0] + pts[1][0]) / 2, my = (pts[0][1] + pts[1][1]) / 2;
+    el("path", { d, stroke: "#555", "stroke-dasharray": "2 4", "stroke-width": 1.2, fill: "none" }, null, gWire);
+    if (/mechanical/i.test(l.type)) { el("path", { d: `M${mx - 9} ${my + 7}L${mx} ${my - 9}L${mx + 9} ${my + 7}Z`, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gSym); continue; }
+    if (/ats/i.test(l.type) && (ia.type === "ATS" || ib.type === "ATS")) continue;
+    const lbl = /key/i.test(l.type) ? "KEY" : /ats/i.test(l.type) ? "ATS" : trunc(l.type, 16);
+    el("rect", { x: mx - 18, y: my - 9, width: 36, height: 16, fill: "#fff", stroke: "#555", "stroke-width": 1 }, null, gSym);
+    el("text", { x: mx, y: my + 3, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, lbl, gSym);
+  }
+  // enclosures: measure all, keep them from cutting across each other, then draw
+  const encs = [];
+  for (const e of m.enclosures) {
+    const members = [...m.items.values()].filter(i => i.inside === e && pos.has(i.id) && !pos.get(i.id).loose).map(i => i.id);
+    if (pos.has(e) && !pos.get(e).loose) members.push(e);
+    const meters = [...m.items.values()].filter(i => i.inside === e && meterBox.has(i.id)).map(i => meterBox.get(i.id));
+    if (!members.length && !meters.length) continue;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const id of members) { const p = pos.get(id); const hw = p.x0 !== undefined ? 0 : p.d.w / 2; x0 = Math.min(x0, p.x0 ?? p.x - Math.min(hw, 40)); x1 = Math.max(x1, rightEdge(m.items.get(id), p)); y0 = Math.min(y0, p.y - (m.items.get(id).type === "Busbar" ? 16 : 0)); y1 = Math.max(y1, p.y + p.d.h); }
+    for (const b of meters) { x0 = Math.min(x0, b.x0); x1 = Math.max(x1, b.x1); y0 = Math.min(y0, b.y0); y1 = Math.max(y1, b.y1); }
+    const tp = m.items.get(e).loc ? 40 : 26;
+    encs.push({ e, x0: x0 - 14, y0: y0 - tp, x1: x1 + 14, y1: y1 + 10, cx0: x0 - 4, cy0: y0 - tp + 6, cx1: x1 + 4, cy1: y1 + 4 });
+  }
+  const area = r => (r.x1 - r.x0) * (r.y1 - r.y0);
+  const inside = (a, b) => b.x0 >= a.x0 && b.x1 <= a.x1 && b.y0 >= a.y0 && b.y1 <= a.y1;
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (const a of encs) for (const b of encs) {
+      if (a === b || area(a) < area(b)) continue;
+      const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+      if (ox <= 0 || oy <= 0 || inside(a, b) || inside(b, a)) continue;
+      if (ox * oy > 0.35 * area(b)) { a.x0 = Math.min(a.x0, b.x0 - 10); a.y0 = Math.min(a.y0, b.y0 - 10); a.x1 = Math.max(a.x1, b.x1 + 10); a.y1 = Math.max(a.y1, b.y1 + 22); }
+      else if (ox <= oy) { const mid = (b.x0 + b.x1) / 2 > (a.x0 + a.x1) / 2 ? (a.x1 + b.x0) / 2 : (a.x0 + b.x1) / 2; if ((b.x0 + b.x1) / 2 > (a.x0 + a.x1) / 2) { a.x1 = Math.min(a.x1, mid - 4); b.x0 = Math.max(b.x0, mid + 4); } else { a.x0 = Math.max(a.x0, mid + 4); b.x1 = Math.min(b.x1, mid - 4); } }
+      else { const below = (b.y0 + b.y1) / 2 > (a.y0 + a.y1) / 2, mid = below ? (a.y1 + b.y0) / 2 : (a.y0 + b.y1) / 2; if (below) { a.y1 = Math.min(a.y1, mid - 4); b.y0 = Math.max(b.y0, mid + 4); } else { a.y0 = Math.max(a.y0, mid + 4); b.y1 = Math.min(b.y1, mid - 4); } }
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  for (const r of encs) { r.x0 = Math.min(r.x0, r.cx0); r.y0 = Math.min(r.y0, r.cy0); r.x1 = Math.max(r.x1, r.cx1); r.y1 = Math.max(r.y1, r.cy1); }
+  for (const r of encs) {
+    el("rect", { x: r.x0, y: r.y0, width: r.x1 - r.x0, height: r.y1 - r.y0, fill: "none", stroke: THEME.enc, "stroke-dasharray": THEME.encDash, "stroke-width": 1 }, null, gEnc);
+    const it = m.items.get(r.e);
+    const maxc = Math.max(12, Math.floor((r.x1 - r.x0 - 16) / 7));
+    const ttl = trunc((it.name || it.tag || it.type) + (it.asset ? "  ·  ID " + it.asset : ""), maxc), tw = ttl.length * 7.6;
+    // keep the title clear of any wire that enters through the top of the outline
+    let tx = r.x0 + 8;
+    for (let k = 0; k < 4; k++) {
+      let hit = null;
+      for (const [child] of m.tree) { const P = pos.get(m.parent.get(child)), Q = pos.get(child) || L.gpos.get(child); if (!P || !Q) continue; const x = Q.x; if (P.y + P.d.h < r.y0 + (it.loc ? 34 : 22) && Q.y > r.y0 && x > tx - 4 && x < tx + tw + 4) hit = Math.max(hit ?? -1e9, x); }
+      if (hit === null || hit + 10 + tw > r.x1 - 4) break;
+      tx = hit + 10;
+    }
+    el("text", { x: tx, y: r.y0 + 17, "font-weight": 700, "font-size": 13 }, ttl, gTxt);
+    if (it.loc) el("text", { x: tx, y: r.y0 + 31, "font-size": 12 }, trunc("Location: " + it.loc, maxc + 4), gTxt);
+  }
+  // symbols
+  for (const r of encs) if (pos.has(r.e)) pos.get(r.e).hasOutline = true;
+  { const hasIn = new Set(m.conns.map(c => c.to)), hasOut = new Set(m.conns.map(c => c.from));
+    for (const [id, p] of pos) { p.noIn = !!opts.hideTails && !hasIn.has(id); p.noOut = !!opts.hideTails && !hasOut.has(id); } }
+  for (const [id, p] of pos) drawItem(m.items.get(id), p, gSym, gWire, gTxt);
+  if (L.looseY !== null) {
+    el("path", { d: `M30 ${L.looseY}H${L.W - 30}`, stroke: "#999", "stroke-dasharray": "4 4" }, null, gWire);
+    el("text", { x: 34, y: L.looseY + 18, "font-weight": 700, "font-size": 13, fill: "#a33b00" }, "NOT CONNECTED YET – tap one, then Connect", gTxt);
+  }
+  if (!opts.print) {
+    const gHit = el("g", { fill: "transparent", stroke: "none" }, null, svg);
+    for (const [id, p] of pos) {
+      const it = m.items.get(id);
+      const x0 = p.x0 ?? p.x - 40, x1 = p.x1 ?? Math.min(rightEdge(it, p), p.x + 150);
+      el("rect", { x: x0, y: p.y - 10, width: x1 - x0, height: p.d.h + 20, "data-key": id, class: "hit" }, null, gHit);
+    }
+    for (const [id, bx] of meterBox) if (!pos.has(id)) el("rect", { x: bx.x0, y: bx.y0, width: bx.x1 - bx.x0, height: bx.y1 - bx.y0, "data-key": id, class: "hit" }, null, gHit);
+  }
+  if (THEME.colour && !opts.noLegend) {
+    const ly = L.H - 34;
+    el("path", { d: `M30 ${ly}h28`, stroke: ESS, "stroke-width": 2.2 }, null, gWire); el("text", { x: 64, y: ly + 4, "font-size": 11 }, "Essential (generator-backed)", gTxt);
+    el("path", { d: `M230 ${ly}h28`, stroke: "#111", "stroke-width": 2.2 }, null, gWire); el("text", { x: 264, y: ly + 4, "font-size": 11 }, "Normal supply", gTxt);
+  }
+  if (LAY.riser) flipRiser(svg, L, m);
+  return { svg, L, pos };
+}
+function mapPath(d, f, rel) {
+  const t = d.match(/[a-zA-Z]|-?\d*\.?\d+(?:e[-+]?\d+)?/g) || []; let i = 0, cmd = "", out = [];
+  const num = () => parseFloat(t[i++]);
+  while (i < t.length) {
+    if (/[a-zA-Z]/.test(t[i])) { cmd = t[i++]; out.push(cmd); if (/[zZ]/.test(cmd)) continue; }
+    else if (/[zZ]/.test(cmd) || !cmd) { i++; continue; }
+    switch (cmd) {
+      case "M": case "L": out.push(num(), f(num())); break;
+      case "m": case "l": out.push(num(), rel(num())); break;
+      case "H": case "h": out.push(num()); break;
+      case "V": out.push(f(num())); break;
+      case "v": out.push(rel(num())); break;
+      case "C": for (let k = 0; k < 3; k++) out.push(num(), f(num())); break;
+      case "c": for (let k = 0; k < 3; k++) out.push(num(), rel(num())); break;
+      default: i++;
+    }
+  }
+  return out.map(v => typeof v === "number" ? +v.toFixed(2) : v).join(" ");
+}
+function flipRiser(svg, L, m) {
+  const H = L.H, flip = v => H - v;
+  const geo = (n, f, rel) => {
+    const tag = n.tagName.toLowerCase(), g = k => parseFloat(n.getAttribute(k));
+    if (tag === "rect") n.setAttribute("y", f === flip ? H - g("y") - g("height") : f(g("y")));
+    else if (tag === "circle") n.setAttribute("cy", f(g("cy")));
+    else if (tag === "path") n.setAttribute("d", mapPath(n.getAttribute("d"), f, rel));
+  };
+  for (const n of svg.querySelectorAll("rect,circle,path")) {
+    const up = n.closest("[data-upr]");
+    if (up) { const [a, b] = up.getAttribute("data-upr").split(",").map(Number), dd = H - a - b; geo(n, v => v + dd, v => v); }
+    else geo(n, flip, v => -v);
+  }
+  // text: flip whole blocks so multi-line labels keep their reading order
+  const texts = [...svg.querySelectorAll("text")].map(n => ({ n, x: +n.getAttribute("x"), y: +n.getAttribute("y"), a: n.getAttribute("text-anchor") || n.parentNode.getAttribute("text-anchor") || "start", p: n.parentNode, fs: parseFloat(n.getAttribute("font-size") || 12) }));
+  texts.sort((u, v) => (u.p === v.p ? 0 : 1) || u.x - v.x || u.y - v.y);
+  const used = new Set();
+  for (const t of texts) {
+    if (used.has(t)) continue;
+    const blk = [t]; used.add(t);
+    for (const u of texts) { if (used.has(u) || u.p !== t.p || u.a !== t.a || Math.abs(u.x - t.x) > 0.5) continue; const last = blk[blk.length - 1]; if (u.y > last.y && u.y - last.y <= 15) { blk.push(u); used.add(u); } }
+    const y0 = blk[0].y, y1 = blk[blk.length - 1].y, asc = blk[0].fs * 0.72;
+    for (const u of blk) u.n.setAttribute("y", +(H - y1 + asc + (u.y - y0)).toFixed(2));
+  }
+  // floor level lines, labelled on the left like a riser schematic
+  if (L.bandTop && m.levels.length) {
+    const gL = el("g", {}, null, svg); svg.insertBefore(gL, svg.firstChild);
+    m.levels.forEach((lv, i) => {
+      const y = H - L.bandTop[i] + 22;
+      el("path", { d: `M20 ${y}H${L.W - 20}`, stroke: "#666", "stroke-dasharray": "16 4 3 4", "stroke-width": 1, fill: "none" }, null, gL);
+      el("text", { x: 24, y: y - 6, "font-size": 12, "font-weight": 700, stroke: "#fff", "stroke-width": 3.5, "paint-order": "stroke" }, lv.toUpperCase(), svg);
+    });
+  }
+}
+function labelLines(it, x, y, g, max) {
+  const lines = [];
+  const fr = THEME.stack && /^\s*[^/]+\/[^/]+\s*$/.test(it.rating || "");
+  const head = [it.circ, fr ? "" : it.rating].filter(Boolean).join("   ");
+  if (head) lines.push([head, 700]);
+  if (fr) {
+    const [a, b] = it.rating.split("/").map(s => s.trim()), dx = x - 30, tw = Math.max(a.length, b.length) * 6.2;
+    el("text", { x: dx, y: y + 10, "text-anchor": "end", "font-size": 10.5 }, a, g);
+    el("path", { d: `M${dx - tw} ${y + 13}H${dx}`, stroke: "#111", "stroke-width": 0.8, fill: "none" }, null, g);
+    el("text", { x: dx, y: y + 24, "text-anchor": "end", "font-size": 10.5 }, b, g);
+  }
+  if (it.name && SWITCHY.concat(["Fuse", "Motor"]).includes(it.type)) lines.push([it.name, 500]);
+  if (it.label && it.label !== it.name) lines.push(["Label: " + it.label, 400]);
+  let n = 0;
+  for (const [t, wgt] of lines) for (const s of wrap(t, max, 2)) { if (n > 3) break; el("text", { x, y: y + n * 13, "font-weight": wgt, "font-size": 11.5 }, s, g); n++; }
+}
+
+function drawItem(it, p, gS, gW, gT) {
+  const tIn = !p.noIn, tOut = !p.noOut;
+  const { x, y, d } = p, t = it.type, h = d.h;
+  const tip = el("title", {}, [it.tag, it.type, it.name].filter(Boolean).join(" · "));
+  if (p.atsBox) {
+    el("rect", { x: x - 28, y, width: 56, height: 22, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(tip);
+    el("text", { x, y: y + 15, "text-anchor": "middle", "font-size": 12, "font-weight": 700 }, trunc(it.name || (it.type === "ATS" ? "ATS" : "MCO"), 9), gT);
+    return;
+  }
+  if (t === "Busbar") {
+    const x0 = p.x0 ?? x - 70, x1 = p.x1 ?? x + 70;
+    el("rect", { x: x0, y, width: x1 - x0, height: h, fill: "#9aa0a6", stroke: "#111", "stroke-width": 1 }, null, gS).appendChild(tip);
+    el("text", { x: x0 + 4, y: y - 5, "font-size": 11, "font-weight": 600 }, trunc(it.name || "Busbar", Math.max(12, Math.floor((x1 - x0) / 11))), gT);
+    return;
+  }
+  if (SWITCHY.includes(t)) {
+    const top = y, c1 = y + 20, c2 = y + 44;
+    el("path", { d: (tIn ? `M${x} ${top}V${c1}` : `M${x} ${c1 - 6}V${c1}`) + (tOut ? `M${x} ${c2}V${y + h}` : "") + `M${x} ${c2}L${x - 14} ${c1 + 2}` }, null, gW);
+    if (/breaker|ACB|tie|RCBO/i.test(t)) el("path", { d: `M${x - 5} ${c1 - 5}l10 10M${x + 5} ${c1 - 5}l-10 10` }, null, gW);
+    else if (t === "Contactor") el("path", { d: `M${x - 6} ${c1}C${x - 6} ${c1 + 8} ${x + 6} ${c1 + 8} ${x + 6} ${c1}` }, null, gW);
+    else el("path", { d: `M${x - 6} ${c1}H${x + 6}` }, null, gW);
+    if (t === "Fuse-switch") el("rect", { x: x - 4, y: y + 3, width: 8, height: 13, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS);
+    if (t === "RCBO / RCD") el("circle", { cx: x, cy: tOut || !tIn ? y + 53 : y + 9, r: 5, fill: "none", stroke: "#111", "stroke-width": 1.2 }, null, gS);
+    if (/ACB/.test(t)) el("rect", { x: x - 20, y: c1 - 10, width: 40, height: 40, fill: "none", stroke: "#111", "stroke-width": .8, "stroke-dasharray": "2 2" }, null, gW);
+    el("rect", { x: x - 16, y, width: 32, height: h, fill: "transparent" }, null, gS).appendChild(tip);
+    if (p.labelBelow) labelLines(it, x + 8, y + h + 14, gT, 24); else labelLines(it, x + 14, y + 16, gT, 26);
+    return;
+  }
+  if (t === "Fuse") {
+    el("path", { d: (tIn ? `M${x} ${y}V${y + 10}` : "") + (tOut ? `M${x} ${y + 36}V${y + h}` : "") || `M${x} ${y + 10}V${y + 10}` }, null, gW);
+    el("rect", { x: x - 6, y: y + 10, width: 12, height: 26, fill: "#fff", stroke: "#111" }, null, gS).appendChild(tip);
+    el("path", { d: `M${x} ${y + 10}V${y + 36}`, stroke: "#111", "stroke-width": 1 }, null, gS);
+    labelLines(it, x + 14, y + 16, gT, 26);
+    return;
+  }
+  if (t === "Earth") {
+    el("path", { d: `M${x} ${y}V${y + 12}M${x - 12} ${y + 12}H${x + 12}M${x - 8} ${y + 17}H${x + 8}M${x - 4} ${y + 22}H${x + 4}` }, null, gW);
+    return;
+  }
+  if (t === "Surge diverter") {
+    el("rect", { x: x - 9, y, width: 18, height: 38, fill: "#fff", stroke: "#111" }, null, gS).appendChild(tip);
+    el("path", { d: `M${x} ${y + 6}V${y + 30}M${x - 5} ${y + 24}L${x} ${y + 31}L${x + 5} ${y + 24}` + (tOut ? `M${x} ${y + 38}V${y + h}` : ""), stroke: "#111", fill: "none", "stroke-width": 1.4 }, null, gS);
+    labelLines(it, x + 16, y + 14, gT, 24);
+    return;
+  }
+  if (t === "Current transformer (CT)") {
+    el("path", { d: `M${x} ${tIn ? y : y + 8}V${tOut ? y + h : y + 32}` }, null, gW);
+    el("circle", { cx: x, cy: y + 16, r: 6, fill: "none", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(tip);
+    el("circle", { cx: x, cy: y + 24, r: 6, fill: "none", stroke: "#111", "stroke-width": 1.2 }, null, gS);
+    labelLines(Object.assign({}, it, { name: it.name || "CT" }), x + 14, y + 16, gT, 24);
+    return;
+  }
+  if (t === "Indicator lights") {
+    el("path", { d: (tIn ? `M${x} ${y}V${y + 10}` : "") + `M${x} ${y + 10}H${x + 52}M${x + 26} ${y + 10}V${y + 14}M${x + 52} ${y + 10}V${y + 14}M${x} ${y + 10}V${y + 14}` }, null, gW);
+    ["R", "W", "B"].forEach((c, i) => {
+      const cx = x + i * 26, cy = y + 21;
+      el("circle", { cx, cy, r: 7, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(i ? el("title", {}, "") : tip);
+      el("path", { d: `M${cx - 5} ${cy - 5}L${cx + 5} ${cy + 5}M${cx + 5} ${cy - 5}L${cx - 5} ${cy + 5}`, "stroke-width": 1, stroke: "#111", fill: "none" }, null, gS);
+      el("text", { x: cx, y: cy + 19, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, c, gT);
+    });
+    labelLines(Object.assign({}, it, { name: it.name || "Indicator lights" }), x + 66, y + 18, gT, 20);
+    return;
+  }
+  if (t === "MEN link") {
+    el("path", { d: `M${x} ${y}V${y + 10}M${x} ${y + 20}V${y + 28}M${x - 12} ${y + 28}H${x + 12}M${x - 8} ${y + 33}H${x + 8}M${x - 4} ${y + 38}H${x + 4}` }, null, gW);
+    el("rect", { x: x - 7, y: y + 10, width: 14, height: 10, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(tip);
+    el("text", { x: x + 16, y: y + 19, "font-size": 11.5, "font-weight": 700 }, it.name || "MEN", gT);
+    return;
+  }
+  if (t === "Motor") {
+    if (tIn) el("path", { d: `M${x} ${y}V${y + 6}` }, null, gW);
+    el("circle", { cx: x, cy: y + 23, r: 17, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+    el("text", { x, y: y + 25, "text-anchor": "middle", "font-size": 14, "font-weight": 700 }, "M", gS);
+    el("text", { x, y: y + 36, "text-anchor": "middle", "font-size": 12 }, "~", gS);
+    labelLines(it, x + 24, y + 16, gT, 24);
+    return;
+  }
+  if (t === "Power factor correction") {
+    el("path", { d: `M${x} ${y}V${y + 14}M${x - 13} ${y + 14}H${x + 13}M${x - 13} ${y + 22}H${x + 13}M${x} ${y + 22}V${y + 30}M${x - 9} ${y + 30}H${x + 9}M${x - 5} ${y + 34}H${x + 5}` }, null, gW);
+    el("rect", { x: x - 14, y: y + 10, width: 28, height: 16, fill: "transparent" }, null, gS).appendChild(tip);
+    labelLines(Object.assign({}, it, { name: it.name || "PFC" }), x + 20, y + 16, gT, 24);
+    return;
+  }
+  if (t === "Load bank connection") {
+    if (tIn) el("path", { d: `M${x} ${y}V${y + 6}` }, null, gW);
+    el("rect", { x: x - 28, y: y + 6, width: 56, height: 30, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(tip);
+    el("path", { d: `M${x - 20} ${y + 21}H${x - 14}L${x - 11} ${y + 14}L${x - 5} ${y + 28}L${x + 1} ${y + 14}L${x + 7} ${y + 28}L${x + 11} ${y + 21}H${x + 20}`, "stroke-width": 1.2, stroke: "#111", fill: "none" }, null, gS);
+    labelLines(Object.assign({}, it, { name: it.name || "Load bank connection" }), x + 34, y + 16, gT, 22);
+    return;
+  }
+  if (/^Source/.test(t)) {
+    if (/Battery/.test(t)) {
+      el("rect", { x: x - 26, y: y + 6, width: 52, height: 40, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+      el("path", { d: `M${x - 12} ${y + 15}V${y + 37}M${x - 6} ${y + 20}V${y + 32}M${x + 4} ${y + 15}V${y + 37}M${x + 10} ${y + 20}V${y + 32}M${x - 6} ${y + 26}H${x + 4}M${x - 20} ${y + 26}H${x - 12}M${x + 10} ${y + 26}H${x + 18}`, "stroke-width": 1.4, stroke: "#111", fill: "none" }, null, gS);
+      if (tOut) el("path", { d: `M${x} ${y + 46}V${y + h}` }, null, gW);
+    } else if (/connection/i.test(t)) {
+      el("circle", { cx: x, cy: y + 20, r: 18, fill: "#fff", stroke: "#111", "stroke-width": 1.4, "stroke-dasharray": "4 3" }, null, gS).appendChild(tip);
+      el("text", { x, y: y + 26, "text-anchor": "middle", "font-size": 17, "font-weight": 700 }, "G", gS);
+      el("path", { d: `M${x - 3} ${y + 38}V${y + 49}M${x + 3} ${y + 38}V${y + 49}M${x - 10} ${y + 46}C${x - 10} ${y + 58} ${x + 10} ${y + 58} ${x + 10} ${y + 46}` + (tOut ? `M${x} ${y + 55}V${y + h}` : "") }, null, gW);
+    } else if (/Transformer/.test(t)) {
+      el("circle", { cx: x, cy: y + 22, r: 18, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+      el("circle", { cx: x, cy: y + 44, r: 18, fill: "none", stroke: "#111", "stroke-width": 1.4 }, null, gS);
+      if (tOut) el("path", { d: `M${x} ${y + 62}V${y + h}` }, null, gW);
+    } else if (/Generator/.test(t)) {
+      el("circle", { cx: x, cy: y + 30, r: 24, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+      el("text", { x, y: y + 37, "text-anchor": "middle", "font-size": 20, "font-weight": 700 }, "G", gS);
+      if (tOut) el("path", { d: `M${x} ${y + 54}V${y + h}` }, null, gW);
+    } else if (/Solar/.test(t)) {
+      el("rect", { x: x - 28, y: y + 6, width: 56, height: 40, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+      el("path", { d: `M${x - 28} ${y + 46}L${x + 28} ${y + 6}` }, null, gW);
+      el("text", { x: x - 20, y: y + 20, "font-size": 10, "font-weight": 700 }, "PV", gS);
+      el("text", { x: x + 6, y: y + 41, "font-size": 12 }, "~", gS);
+      if (tOut) el("path", { d: `M${x} ${y + 46}V${y + h}` }, null, gW);
+    } else {
+      el("path", { d: `M${x} ${y + 10}V${y + h}M${x - 8} ${y + 20}L${x} ${y + 8}L${x + 8} ${y + 20}` }, null, gW);
+    }
+    const lines = wrap(it.name || it.tag || it.type.replace(/^Source – /, ""), 24, 2), nb = lines.length; if (it.rating) lines.push(it.rating);
+    lines.forEach((s, i) => el("text", { x: x + 32, y: y + 18 + i * 13, "font-size": 12, "font-weight": i < nb ? 700 : 400 }, s, gT));
+    return;
+  }
+  // boxes: boards, loads, UPS, ATS, meters, off-sheet, unknown
+  if (p.small) {
+    el("rect", { x: x - 40, y, width: 80, height: 30, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS).appendChild(tip);
+    el("text", { x, y: y + 19, "text-anchor": "middle", "font-size": 12, "font-weight": 700 }, trunc(it.name || it.tag || (it.type === "ATS" ? "ATS" : "MCO"), 14), gT);
+    return;
+  }
+  if ((t === "ATS" || t === "Manual changeover switch") && !p.atsBox && !p.small) {
+    // changeover symbol: two fixed contacts (I and II) above a common pivot
+    const c = y + 18, pv = y + 46;
+    el("path", { d: (tIn ? `M${x} ${y}V${y + 6}H${x - 12}V${c}` : `M${x - 12} ${y + 10}V${c}`) + `M${x + 12} ${y + 9}V${c}` + (tOut ? `M${x} ${pv}V${y + h}` : "") + `M${x} ${pv}L${x - 11} ${c + 3}` }, null, gW);
+    el("circle", { cx: x + 12, cy: y + 7, r: 2.5, fill: "#fff", stroke: "#111", "stroke-width": 1.2 }, null, gS);
+    el("circle", { cx: x, cy: pv, r: 2.2, fill: "#111" }, null, gS);
+    el("rect", { x: x - 20, y, width: 40, height: h, fill: "transparent" }, null, gS).appendChild(tip);
+    const tag = t === "ATS" ? "ATS" : "MCO";
+    el("rect", { x: x - 60, y: y + 30, width: 34, height: 16, fill: "#fff", stroke: "#111", "stroke-width": 1 }, null, gS);
+    el("text", { x: x - 43, y: y + 42, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, tag, gS);
+    labelLines(it, x + 26, y + 32, gT, 22);
+    return;
+  }
+  if (t === "UPS") {
+    el("path", { d: (tIn ? `M${x} ${y}V${y + 6}` : "") + (tOut ? `M${x} ${y + 40}V${y + h}` : "") || `M${x} ${y + 6}V${y + 6}` }, null, gW);
+    el("rect", { x: x - 17, y: y + 6, width: 34, height: 34, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+    el("path", { d: `M${x - 17} ${y + 40}L${x + 17} ${y + 6}`, stroke: "#111", "stroke-width": 1, fill: "none" }, null, gS);
+    el("text", { x: x - 9, y: y + 19, "text-anchor": "middle", "font-size": 11 }, "~", gS);
+    el("text", { x: x + 9, y: y + 36, "text-anchor": "middle", "font-size": 11 }, "=", gS);
+    const lines = wrap(it.name || it.tag || "UPS", 24, 2), nb = lines.length; if (it.asset) lines.push("ID " + it.asset); if (it.rating) lines.push(it.rating);
+    lines.forEach((s, i) => el("text", { x: x + 24, y: y + 16 + i * 13, "font-size": 11.5, "font-weight": i < nb ? 700 : 400 }, s, gT));
+    return;
+  }
+  if (t === "Power meter" && !p.small) {
+    el("path", { d: (tIn ? `M${x} ${y}V${y + 9}` : "") + (tOut ? `M${x} ${y + 31}V${y + h}` : "") || `M${x} ${y + 9}V${y + 9}` }, null, gW);
+    el("circle", { cx: x, cy: y + 20, r: 11, fill: "#fff", stroke: "#111", "stroke-width": 1.4 }, null, gS).appendChild(tip);
+    el("text", { x, y: y + 25, "text-anchor": "middle", "font-size": 12, "font-weight": 700 }, "M", gS);
+    const lines = wrap(it.name || it.tag || "Meter", 24, 2), nb = lines.length; if (it.asset) lines.push("ID " + it.asset);
+    lines.forEach((s, i) => el("text", { x: x + 18, y: y + 16 + i * 13, "font-size": 11.5, "font-weight": i < nb ? 700 : 400 }, s, gT));
+    return;
+  }
+  if (t === "Switchboard / DB" && THEME.board === "bar") {
+    el("rect", { x: x - 24, y: y + 1, width: 48, height: 9, fill: "#111", stroke: "#111", "stroke-width": 1 }, null, gS).appendChild(tip);
+    el("rect", { x: x - 20, y: y + 3.5, width: 40, height: 4, fill: "#fff", stroke: "none" }, null, gS);
+    const ls = wrap(it.name || it.tag || "(no name)", 22, 2), nb2 = ls.length;
+    if (it.asset) ls.push("ID " + it.asset); if (it.loc && !p.hasOutline) ls.push(it.loc);
+    ls.forEach((s, i) => el("text", { x: x + 30, y: y + 10 + i * 12, "font-size": 11, "font-weight": i < nb2 ? 700 : 400 }, s, gT));
+    if (h > 12 && tOut) el("path", { d: `M${x} ${y + 10}V${y + h}` }, null, gW);
+    return;
+  }
+  const bw = Math.min(d.w - 20, 170), bh = h - 8, bx = x - bw / 2, by = y;
+  const fill = t === "Switchboard / DB" ? THEME.boardFill : t === "Load / equipment" ? "#e9eaeb" : "#fff";
+  el("rect", { x: bx, y: by, width: bw, height: bh, fill, stroke: "#111", "stroke-width": 1.2, "stroke-dasharray": t === "Off-sheet reference" ? "5 3" : null }, null, gS).appendChild(tip);
+  if (t === "Switchboard / DB") el("path", { d: `M${bx} ${by + bh}L${bx + bw} ${by + bh}L${bx + bw} ${by + bh - 14}Z`, fill: "#111" }, null, gS);
+  if (t === "Power meter") el("text", { x: bx + 6, y: by + 13, "font-size": 10, "font-weight": 700, fill: "#555" }, "METER", gS);
+  const lines = wrap(it.name || it.tag || (t === "Switchboard / DB" ? "(no name)" : t), 26, 2), nb = lines.length;
+  if (it.asset) lines.push("ID " + it.asset);
+  if (it.loc && !p.hasOutline) lines.push(it.loc);
+  if (it.off) lines.push(it.off);
+  if (lines.length > 4) lines.length = 4;
+  const startY = by + bh / 2 - (lines.length - 1) * 6.5 + 4 - (t === "Switchboard / DB" ? 3 : 0);
+  lines.forEach((s, i) => el("text", { x, y: startY + i * 13, "text-anchor": "middle", "font-size": 11.5, "font-weight": i < nb ? 700 : 400, stroke: "none", fill: t === "Switchboard / DB" ? THEME.boardText : "#111" }, trunc(s, 30), gT));
+  if (h > bh && tOut) el("path", { d: `M${x} ${by + bh}V${y + h}` }, null, gW);
+}
+
+
+
+/* ---------- vocabulary ---------- */
+const CATS = [
+  ["Supplies", ["Source – Transformer", "Source – Generator", "Source – Generator connection", "Source – Solar / inverter", "Source – Battery storage", "Source – Off-sheet supply"]],
+  ["Boards & busbars", ["Switchboard / DB", "Busbar", "Bus tie / coupler"]],
+  ["Switching & changeover", ["Main switch / ACB", "Isolator / switch", "Fuse-switch", "Manual changeover switch", "ATS", "Contactor"]],
+  ["Protection", ["Circuit breaker – MCCB", "Circuit breaker – MCB", "RCBO / RCD", "Fuse", "Surge diverter"]],
+  ["Metering & indication", ["Power meter", "Current transformer (CT)", "Indicator lights"]],
+  ["Earthing", ["Earth", "MEN link"]],
+  ["Loads & equipment", ["Load / equipment", "Motor", "UPS", "Power factor correction", "Load bank connection", "Off-sheet reference"]]];
+const TYPES = CATS.flatMap(c => c[1]);
+const SHORT = { "Source – Transformer": "Transformer", "Source – Generator": "Generator", "Source – Generator connection": "Generator connection point", "Source – Battery storage": "Battery / BESS", "Manual changeover switch": "Manual changeover", "Current transformer (CT)": "Current transformer (CT)", "Power factor correction": "Power factor correction", "RCBO / RCD": "RCBO / RCD", "Source – Solar / inverter": "Solar / inverter", "Source – Off-sheet supply": "Supply from another SLD", "Switchboard / DB": "Board / DB", "Main switch / ACB": "Main switch / ACB", "Circuit breaker – MCCB": "MCCB", "Circuit breaker – MCB": "MCB", "Isolator / switch": "Isolator / switch", "Bus tie / coupler": "Bus tie", "Load / equipment": "Load / equipment", "Off-sheet reference": "To another SLD" };
+const CORES = ["", "1-core", "2 x 1-core", "3 x 1-core", "4 x 1-core", "2C+E", "3C+E", "4-core", "4C+E"];
+const COND = ["", "Copper", "Aluminium"];
+const INS = ["", "XLPE", "XLPE fire rated", "X90", "TPS", "Orange circular", "Busbar / internal", "Not shown"];
+const STYLE = ["Solid", "Dashed"];
+const LINKS = ["Meter on incoming cable", "Key interlock", "Mechanical interlock", "ATS control", "Control / shunt trip", "Other"];
+const SIZES = { A4: [595.28, 841.89], A3: [841.89, 1190.55], A2: [1190.55, 1683.78], A1: [1683.78, 2383.94], A0: [2383.94, 3370.39] };
+const ICON = {
+  "Source – Transformer": '<circle cx="20" cy="14" r="8"/><circle cx="20" cy="25" r="8"/><path d="M20 33v6"/>',
+  "Source – Generator": '<circle cx="20" cy="17" r="11"/><text x="20" y="22" font-size="13" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">G</text><path d="M20 28v11"/>',
+  "Source – Solar / inverter": '<rect x="7" y="7" width="26" height="20"/><path d="M7 27L33 7M20 27v12"/>',
+  "Source – Off-sheet supply": '<path d="M20 4v34M12 12l8-8 8 8"/>',
+  "Switchboard / DB": '<rect x="5" y="10" width="30" height="20"/><path d="M5 30h30v-8z" fill="currentColor"/>',
+  "Busbar": '<rect x="3" y="12" width="34" height="5" fill="currentColor"/><path d="M10 17v14M20 17v14M30 17v14"/>',
+  "Main switch / ACB": '<path d="M20 2v10M20 28v10M20 28l-8-14M16 8l8 8M24 8l-8 8"/><rect x="9" y="5" width="22" height="26" stroke-dasharray="2 2"/>',
+  "Circuit breaker – MCCB": '<path d="M20 2v12M20 28v10M20 28l-8-14M16 10l8 8M24 10l-8 8"/>',
+  "Circuit breaker – MCB": '<path d="M20 4v10M20 28v8M20 28l-7-13M17 11l6 6M23 11l-6 6"/>',
+  "Fuse": '<path d="M20 2v36"/><rect x="15" y="10" width="10" height="20" fill="none"/>',
+  "Isolator / switch": '<path d="M20 2v12M20 28v10M20 28l-8-14M15 14h10"/>',
+  "Bus tie / coupler": '<rect x="2" y="17" width="11" height="5" fill="currentColor"/><rect x="27" y="17" width="11" height="5" fill="currentColor"/><path d="M13 19.5h4M23 19.5h4M17 19.5l6-7"/>',
+  "ATS": '<rect x="4" y="12" width="32" height="16"/><text x="20" y="24" font-size="10" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">ATS</text>',
+  "UPS": '<rect x="4" y="12" width="32" height="16"/><text x="20" y="24" font-size="10" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">UPS</text>',
+  "Power meter": '<circle cx="20" cy="20" r="11"/><text x="20" y="25" font-size="12" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">M</text>',
+  "Surge diverter": '<rect x="14" y="6" width="12" height="24"/><path d="M20 10v14M16 20l4 5 4-5M20 30v8"/>',
+  "Earth": '<path d="M20 4v18M8 22h24M12 27h16M16 32h8"/>',
+  "Load / equipment": '<rect x="5" y="10" width="30" height="20" fill="currentColor" fill-opacity=".18"/>',
+  "Off-sheet reference": '<rect x="5" y="10" width="30" height="20" stroke-dasharray="4 3"/><path d="M14 20h12M22 16l4 4-4 4"/>',
+  "Source – Generator connection": '<circle cx="20" cy="13" r="10" stroke-dasharray="3 2"/><text x="20" y="17.5" font-size="11" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">G</text><path d="M17 23v6M23 23v6M13 27c0 8 14 8 14 0M20 33v6"/>',
+  "Source – Battery storage": '<rect x="5" y="9" width="30" height="22"/><path d="M13 13v14M17 16v8M23 13v14M27 16v8M17 20h6M8 20h5M27 20h5"/>',
+  "RCBO / RCD": '<path d="M20 2v12M20 28v10M20 28l-8-14M16 10l8 8M24 10l-8 8"/><circle cx="20" cy="34" r="3.5"/>',
+  "Fuse-switch": '<path d="M20 2v1M20 13v1M20 28v10M20 28l-8-14M15 14h10"/><rect x="17" y="3" width="6" height="10"/>',
+  "Contactor": '<path d="M20 2v12M20 28v10M20 28l-8-14M15 14c0 5 10 5 10 0"/>',
+  "Manual changeover switch": '<path d="M10 2v10M30 2v10M20 38V28M20 28L11 13"/><circle cx="10" cy="12" r="1.6" fill="currentColor"/><circle cx="30" cy="12" r="1.6" fill="currentColor"/><text x="6" y="27" font-size="8" font-weight="700" fill="currentColor" stroke="none">I</text><text x="27" y="27" font-size="8" font-weight="700" fill="currentColor" stroke="none">II</text>',
+  "Current transformer (CT)": '<path d="M20 2v36"/><circle cx="20" cy="16" r="6"/><circle cx="20" cy="24" r="6"/>',
+  "Indicator lights": '<path d="M8 6h24M8 6v8M20 6v8M32 6v8"/><circle cx="8" cy="20" r="5"/><circle cx="20" cy="20" r="5"/><circle cx="32" cy="20" r="5"/><path d="M5 17l6 6M11 17l-6 6M17 17l6 6M23 17l-6 6M29 17l6 6M35 17l-6 6" stroke-width="1.4"/><text x="8" y="35" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">R</text><text x="20" y="35" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">W</text><text x="32" y="35" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">B</text>',
+  "MEN link": '<path d="M20 2v9M20 19v8M10 27h20M14 32h12M18 37h4"/><rect x="15" y="11" width="10" height="8"/>',
+  "Motor": '<circle cx="20" cy="20" r="14"/><text x="20" y="21" font-size="12" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">M</text><text x="20" y="31" font-size="10" text-anchor="middle" fill="currentColor" stroke="none">~</text>',
+  "Power factor correction": '<path d="M20 2v13M9 15h22M9 21h22M20 21v8M13 29h14M16 33h8"/>',
+  "Load bank connection": '<rect x="4" y="11" width="32" height="18"/><path d="M8 20h4l2-5 4 10 4-10 4 10 2-5h4" stroke-width="1.6"/>'
+};
+const iconSvg = t => '<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' + (ICON[t] || '<rect x="6" y="10" width="28" height="20"/>') + '</svg>';
+
+/* ---------- state ---------- */
+const S = { boards: [], board: null, sel: null, mode: "overview", picker: null, connect: null, zoom: 1, fitted: false, autoFit: true, more: false, undo: [], model: null, armDelete: null };
+let db = null, col = null, mcp = null, downloads = null, assetsApi = null, dictation = null, dictTarget = null, dictBtn = null, storeMode = "loading";
+
+function cur() { return S.board; }
+function itemByKey(k) { return S.board && S.board.items.find(i => i.key === k); }
+function itemLabel(it) { if (!it) return "?"; const n = it.name || SHORT[it.type] || it.type || "Item"; return (it.tag ? it.tag + " – " : "") + n + (it.circ && !it.name ? " " + it.circ : ""); }
+function newBoard(name) { return { id: rid(), name: name || "New board", items: [], conns: [], links: [], title: { size: "A3", orient: "Landscape" }, revs: [], updatedAt: Date.now() }; }
+
+/* ---------- storage ---------- */
+const LS = "sldBuilderBoards";
+let saveTimer = null, saving = false, saveAgain = false;
+function setSave(t, err) { const s = $("#saveState"); s.textContent = t; s.className = err ? "err" : ""; }
+function clean(b) { return JSON.parse(JSON.stringify(b)); }
+function scheduleSave() {
+  setSave(storeMode === "db" ? "Saving…" : "Saving on this device…");
+  clearTimeout(saveTimer); saveTimer = setTimeout(flush, 700);
+}
+async function flush() {
+  if (saving) { saveAgain = true; return; }
+  saving = true;
+  const b = S.board;
+  try {
+    if (storeMode === "db" && b) {
+      await col.doc(b.id).set(clean(b));
+      setSave("Saved");
+    } else {
+      try { localStorage.setItem(LS, JSON.stringify(S.boards)); setSave("Saved on this device only"); }
+      catch (e) { setSave("Not saved – download a backup", true); }
+    }
+  } catch (e) {
+    if (e && e.code === "quota_exceeded") setSave("Storage full – delete old boards", true);
+    else if (e && e.code === "unavailable") { setSave("Retrying save…", true); setTimeout(flush, 2500 + Math.random() * 1500); }
+    else setSave("Not saved – download a backup", true);
+  } finally {
+    saving = false;
+    if (saveAgain) { saveAgain = false; flush(); }
+  }
+}
+async function removeBoardStore(id) {
+  if (storeMode === "db") { try { await col.doc(id).delete(); } catch (e) { setSave("Couldn't delete from storage", true); } }
+  else { try { localStorage.setItem(LS, JSON.stringify(S.boards)); } catch (e) {} }
+}
+async function initStore() {
+  let user = null, uid = null;
+  try { db = await claude.use("db"); user = await claude.use("user"); uid = user ? await user.id() : null; } catch (e) { db = null; }
+  try { mcp = await claude.use("mcp"); } catch (e) { mcp = null; }
+  try { downloads = await claude.use("downloads"); } catch (e) { downloads = null; }
+  try { assetsApi = await claude.use("assets"); } catch (e) { assetsApi = null; }
+  try { dictation = await claude.use("dictation"); } catch (e) { dictation = null; }
+  if (dictation) {
+    dictation.onFinal(({ text }) => { if (dictTarget) dictTarget.value = dictTarget.value ? dictTarget.value + text : text.trimStart(); });
+    dictation.onState(({ state }) => {
+      if (dictBtn) dictBtn.textContent = state === "idle" ? "Speak" : "Stop";
+      if (state === "idle" && dictTarget) { const t = dictTarget; dictTarget = null; t.dispatchEvent(new Event("change")); }
+    });
+  }
+  if (db && uid) {
+    col = db.collection("data/users/" + uid);
+    try {
+      const snap = await Promise.race([col.get(), new Promise((_, rej) => setTimeout(() => rej({ code: "timeout" }), 10000))]);
+      S.boards = snap.docs.map(d => d.data()).filter(b => b && b.id && Array.isArray(b.items)).map(clean);
+      storeMode = "db"; setSave("Saved");
+      return;
+    } catch (e) { setSave("Can't reach storage – working on this device", true); }
+  }
+  storeMode = "local";
+  try { S.boards = JSON.parse(localStorage.getItem(LS) || "[]"); } catch (e) { S.boards = []; }
+  if (!(db && uid)) setSave("Saved on this device only");
+}
+
+/* ---------- editing ---------- */
+function mutate(fn) {
+  const b = S.board; if (!b) return;
+  S.undo.push(JSON.stringify(b)); if (S.undo.length > 40) S.undo.shift();
+  fn(b); b.updatedAt = Date.now();
+  scheduleSave(); refresh();
+}
+function undo() {
+  const prev = S.undo.pop(); if (!prev) return;
+  const b = JSON.parse(prev), i = S.boards.findIndex(x => x.id === b.id);
+  if (i >= 0) S.boards[i] = b; S.board = b;
+  if (S.sel && !itemByKey(S.sel)) { S.sel = null; S.mode = "overview"; }
+  scheduleSave(); refresh();
+}
+function defaultsFor(type, anchor, dir) {
+  const it = { key: rid(), tag: "", type, name: "", circ: "", rating: "", label: "", asset: "", loc: "", inside: "", order: "", off: "", notes: "" };
+  const inBoardTypes = SWITCHY.concat(["Fuse", "Busbar", "ATS", "Manual changeover switch", "Power meter", "Current transformer (CT)", "Indicator lights", "Surge diverter", "Earth", "MEN link", "UPS", "Power factor correction"]);
+  if (anchor && inBoardTypes.includes(type)) {
+    if (anchor.type === "Switchboard / DB" && dir === "below") it.inside = anchor.key;
+    else if (anchor.inside) it.inside = anchor.inside;
+  }
+  return it;
+}
+function connDefaults(from, to) {
+  const internal = from.type === "Busbar" || to.type === "Busbar" || (to.inside && to.inside === from.key) || (from.inside && to.inside && from.inside === to.inside) || (from.inside && from.inside === to.key);
+  return { id: rid(), from: from.key, to: to.key, sets: "", cores: "", size: "", cond: "", ins: internal ? "Busbar / internal" : "", style: "Solid", label: "", over: "" };
+}
+function prefillOn() { try { return localStorage.getItem("sldPrefill") !== "off"; } catch (e) { return true; } }
+function addItem(type, mode, anchorKey) {
+  const anchor = itemByKey(anchorKey);
+  const it = defaultsFor(type, anchor, mode);
+  mutate(b => {
+    b.items.push(it);
+    if (anchor && mode === "below") b.conns.push(connDefaults(anchor, it));
+    if (anchor && mode === "supply") b.conns.push(connDefaults(it, anchor));
+    if (type === "Switchboard / DB" && prefillOn()) {
+      const ms = defaultsFor("Isolator / switch", it, "below"); ms.name = "MAIN SWITCH";
+      const bus = defaultsFor("Busbar", it, "below");
+      b.items.push(ms, bus); b.conns.push(connDefaults(it, ms), connDefaults(ms, bus));
+    }
+  });
+  S.sel = it.key; S.mode = "item"; S.picker = null; refresh(true);
+}
+function bump(v) { const m = String(v || "").match(/^(.*?)(\d+)(\D*)$/); return m ? m[1] + (parseInt(m[2], 10) + 1) + m[3] : (v || ""); }
+function duplicateItem(k) {
+  const src = itemByKey(k); if (!src) return;
+  const it = Object.assign({}, src, { key: rid(), tag: src.tag ? bump(src.tag) : "", circ: bump(src.circ), photos: [] });
+  mutate(b => {
+    b.items.splice(b.items.findIndex(i => i.key === k) + 1, 0, it);
+    for (const c of b.conns.filter(c => c.to === k)) b.conns.push(Object.assign({}, c, { id: rid(), to: it.key }));
+  });
+  S.sel = it.key; S.mode = "item"; refresh(true);
+}
+const MULTI_TYPES = ["Circuit breaker – MCCB", "Circuit breaker – MCB", "RCBO / RCD", "Fuse", "Fuse-switch", "Isolator / switch", "Contactor"];
+function addSeveral(anchorKey, type, count, prefix, start, rating) {
+  const anchor = itemByKey(anchorKey); if (!anchor) return;
+  const made = [];
+  mutate(b => {
+    for (let n = 0; n < count; n++) {
+      const it = defaultsFor(type, anchor, "below");
+      it.circ = prefix + (start + n); it.rating = rating || "";
+      b.items.push(it); b.conns.push(connDefaults(anchor, it)); made.push(it.key);
+    }
+  });
+  S.sel = anchorKey; S.mode = "item"; refresh(true);
+}
+function nextCircuit(anchorKey) {
+  const kids = S.board.conns.filter(c => c.from === anchorKey).map(c => itemByKey(c.to)).filter(Boolean);
+  let prefix = "", num = 0;
+  for (const k of kids) { const m = String(k.circ || "").match(/^(.*?)(\d+)$/); if (m && +m[2] >= num) { prefix = m[1]; num = +m[2]; } }
+  return { prefix, start: num + 1 };
+}
+function multiView() {
+  const anchor = itemByKey(S.picker && S.picker.anchor); if (!anchor) { S.mode = "overview"; return overviewView(); }
+  const nx = nextCircuit(anchor.key);
+  const count = h("input", { type: "number", inputmode: "numeric", min: "1", max: "40", value: "6" });
+  const type = h("select", {}, ...MULTI_TYPES.map(t => h("option", { value: t, text: SHORT[t] || t })));
+  const prefix = h("input", { type: "text", value: nx.prefix, placeholder: "e.g. Q or CB", autocomplete: "off" });
+  const start = h("input", { type: "number", inputmode: "numeric", value: String(nx.start) });
+  const rating = h("input", { type: "text", placeholder: "e.g. 63A (optional)", autocomplete: "off" });
+  const preview = h("p", { class: "sub" });
+  const upd = () => { const n = Math.max(1, Math.min(40, parseInt(count.value, 10) || 1)), s0 = parseInt(start.value, 10) || 1; preview.textContent = "Adds " + n + " × " + (SHORT[type.value] || type.value) + ": " + prefix.value + s0 + (n > 1 ? " to " + prefix.value + (s0 + n - 1) : "") + "."; };
+  [count, type, prefix, start].forEach(x => x.addEventListener("input", upd)); upd();
+  return [h("h2", { text: "Add several below " + trunc(itemLabel(anchor), 24) }),
+    h("p", { class: "sub", text: "Each one is wired in below this item and numbered in turn. Edit any of them afterwards." }),
+    h("div", { class: "form" }, h("label", {}, "How many", count), h("label", {}, "Type", type), h("label", {}, "Number prefix", prefix), h("label", {}, "Start at", start), h("label", { class: "full" }, "Rating (same for all)", rating)),
+    preview,
+    h("div", { class: "row", style: "margin-top:8px" },
+      h("button", { type: "button", on: { click: () => { S.mode = "item"; S.picker = null; renderPanel(); } } }, "Cancel"),
+      h("button", { type: "button", class: "acc", on: { click: () => addSeveral(anchor.key, type.value, Math.max(1, Math.min(40, parseInt(count.value, 10) || 1)), prefix.value.trim(), parseInt(start.value, 10) || 1, rating.value.trim()) } }, "Add them"))];
+}
+function changeoverView() {
+  const target = itemByKey(S.picker && S.picker.anchor); if (!target) { S.mode = "overview"; return overviewView(); }
+  const b = S.board, existing = b.conns.filter(c => c.to === target.key);
+  const type = h("select", {}, h("option", { value: "ATS", text: "Automatic (ATS)" }), h("option", { value: "Manual changeover switch", text: "Manual changeover switch" }));
+  const rating = h("input", { type: "text", placeholder: "e.g. 630A", autocomplete: "off" });
+  const s1 = h("select", {}, ...existing.map(c => h("option", { value: "c:" + c.id, text: "Existing: " + trunc(itemLabel(itemByKey(c.from)), 34) })), h("option", { value: "Source – Transformer", text: "New transformer" }), h("option", { value: "Source – Off-sheet supply", text: "New supply from another SLD" }));
+  const s2 = h("select", {}, h("option", { value: "Source – Generator", text: "New generator" }), h("option", { value: "Source – Generator connection", text: "New generator connection point" }), h("option", { value: "Source – Battery storage", text: "New battery / BESS" }));
+  const go = () => {
+    const co = defaultsFor(type.value, target, "supply");
+    co.inside = target.type === "Switchboard / DB" ? target.key : (target.inside || "");
+    co.rating = rating.value.trim();
+    mutate(bb => {
+      bb.items.push(co);
+      if (s1.value.startsWith("c:")) { const c = bb.conns.find(x => x.id === s1.value.slice(2)); if (c) c.to = co.key; }
+      else { const a = defaultsFor(s1.value, null, "supply"); bb.items.push(a); bb.conns.push(connDefaults(a, co)); }
+      const g = defaultsFor(s2.value, null, "supply"); bb.items.push(g); bb.conns.push(connDefaults(g, co));
+      bb.conns.push(connDefaults(co, target));
+    });
+    S.sel = co.key; S.mode = "item"; S.picker = null; refresh(true);
+  };
+  return [h("h2", { text: "Add a changeover to " + trunc(itemLabel(target), 24) }),
+    h("p", { class: "sub", text: "Builds the changeover switch, both supplies and the interlock in one go. The left supply is drawn on the normally closed contact." }),
+    h("div", { class: "form" }, h("label", { class: "full" }, "Changeover type", type), h("label", { class: "full" }, "Supply 1 (left, normally closed)", s1), h("label", { class: "full" }, "Supply 2 (right)", s2), h("label", { class: "full" }, "Rating (optional)", rating)),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { type: "button", on: { click: () => { S.mode = "item"; S.picker = null; renderPanel(); } } }, "Cancel"), h("button", { type: "button", class: "acc", on: { click: go } }, "Add changeover"))];
+}
+function siblingsOf(k) {
+  const m = S.model; const p = m.parent.get(k); if (!p) return null;
+  const list = (m.kids.get(p) || []).filter(x => itemByKey(x)); return list.length > 1 ? list : null;
+}
+function moveItem(k, dir) {
+  const sib = siblingsOf(k); if (!sib) return;
+  const i = sib.indexOf(k), j = i + dir; if (i < 0 || j < 0 || j >= sib.length) return;
+  const order = sib.slice(); [order[i], order[j]] = [order[j], order[i]];
+  mutate(b => { order.forEach((key, n) => { const it = b.items.find(x => x.key === key); if (it) it.order = String(n + 1); }); });
+}
+function deleteItem(k) {
+  mutate(b => {
+    b.items = b.items.filter(i => i.key !== k);
+    b.conns = b.conns.filter(c => c.from !== k && c.to !== k);
+    b.links = b.links.filter(l => l.from !== k && l.to !== k);
+    for (const i of b.items) if (i.inside === k) i.inside = "";
+  });
+  S.sel = null; S.mode = "overview"; refresh();
+}
+function finishConnect(targetKey) {
+  const c = S.connect; S.connect = null;
+  if (!c || targetKey === c.from) { refresh(); return; }
+  const a = itemByKey(c.from), t = itemByKey(targetKey); if (!a || !t) { refresh(); return; }
+  if (c.kind === "Feeds") {
+    if (S.board.conns.some(x => x.from === a.key && x.to === t.key)) { refresh(); return; }
+    mutate(b => b.conns.push(connDefaults(a, t)));
+  } else {
+    let from = a.key, to = t.key;
+    if (c.kind === "Meter on incoming cable" && !METERISH.includes(a.type) && METERISH.includes(t.type)) { from = t.key; to = a.key; }
+    if (c.kind === "ATS control" && a.type !== "ATS" && t.type === "ATS") { from = t.key; to = a.key; }
+    mutate(b => b.links.push({ id: rid(), from, to, type: c.kind }));
+  }
+  S.sel = c.from; S.mode = "item"; refresh();
+}
+
+/* ---------- drawing on screen ---------- */
+function viewOpts(b) { const t = b.title || {}; return { hideTails: t.tails !== "show", theme: t.theme || "standard", layout: t.layout || "standard" }; }
+function refresh(scrollToSel) {
+  renderBoardSel();
+  const b = S.board;
+  $("#undoBtn").disabled = !S.undo.length;
+  $("#pdfBtn").disabled = !b; $("#addFree").disabled = !b;
+  renderBanner();
+  if (!b) {
+    $("#paper").replaceChildren(h("div", { class: "empty" },
+      h("p", { text: "No boards yet. Start a new one, or bring in a sheet you've already filled in." }),
+      h("button", { class: "acc", type: "button", on: { click: () => createBoard() } }, "New board"),
+      h("button", { type: "button", on: { click: () => openImport() } }, "Import from Google Sheet")));
+    $("#panel").replaceChildren(h("h2", { text: "Welcome" }), h("p", { class: "sub", text: "Boards you make here are saved to your Claude account." }));
+    return;
+  }
+  S.model = build(b);
+  const { svg, L, pos } = drawSVG(S.model, Object.assign(viewOpts(b), { sel: S.sel, from: S.connect && S.connect.from }));
+  svg.dataset.w = L.W; svg.dataset.h = L.H;
+  $("#paper").replaceChildren(svg);
+  if (!S.fitted || S.autoFit) { fit(); S.zoom = Math.max(S.zoom, 0.5); S.fitted = true; }
+  applyZoom();
+  renderPanel();
+  if (scrollToSel && S.sel && pos.get(S.sel)) {
+    const p = pos.get(S.sel), sc = $("#scroller");
+    sc.scrollTo({ left: Math.max(0, p.x * S.zoom - sc.clientWidth / 2), top: Math.max(0, p.y * S.zoom - sc.clientHeight / 3), behavior: "smooth" });
+  }
+}
+function applyZoom() {
+  const svg = $("#paper svg"); if (!svg) return;
+  svg.style.width = Math.round(svg.dataset.w * S.zoom) + "px";
+  svg.style.height = Math.round(svg.dataset.h * S.zoom) + "px";
+  $("#zLabel").textContent = Math.round(S.zoom * 100) + "%";
+}
+function fit() { const svg = $("#paper svg"); if (!svg) return; S.zoom = Math.max(0.2, Math.min(1.4, ($("#scroller").clientWidth - 26) / svg.dataset.w)); applyZoom(); }
+$("#zIn").addEventListener("click", () => { S.autoFit = false; S.zoom = Math.min(3, S.zoom * 1.25); applyZoom(); });
+$("#zOut").addEventListener("click", () => { S.autoFit = false; S.zoom = Math.max(0.15, S.zoom / 1.25); applyZoom(); });
+$("#zFit").addEventListener("click", () => { S.autoFit = true; fit(); });
+$("#paper").addEventListener("click", ev => {
+  const t = ev.target.closest && ev.target.closest("[data-key]");
+  if (S.connect) { if (t) finishConnect(t.getAttribute("data-key")); return; }
+  if (t) { S.sel = t.getAttribute("data-key"); S.mode = "item"; S.picker = null; S.armDelete = null; refresh(); if (window.innerWidth < 1000) $("#panel").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  else if (S.sel) { S.sel = null; S.mode = "overview"; refresh(); }
+});
+
+function renderBoardSel() {
+  const sel = $("#boardSel");
+  sel.replaceChildren(...S.boards.slice().sort((a, b) => (a.name || "").localeCompare(b.name || "")).map(b => h("option", { value: b.id, text: b.name || "Untitled board" })));
+  sel.hidden = !S.boards.length;
+  if (S.board) sel.value = S.board.id;
+}
+$("#boardSel").addEventListener("change", e => openBoard(e.target.value));
+function openBoard(id) {
+  const b = S.boards.find(x => x.id === id); if (!b) return;
+  S.board = b; S.sel = null; S.mode = "overview"; S.undo = []; S.connect = null; S.picker = null; S.fitted = false; S.autoFit = true;
+  try { localStorage.setItem("sldBuilderLast", id); } catch (e) {}
+  refresh();
+}
+function createBoard(b) {
+  b = b || newBoard("Board " + (S.boards.length + 1));
+  S.boards.push(b); openBoard(b.id); scheduleSave();
+  if (!b.items.length) { S.mode = "details"; refresh(); }
+}
+$("#newBoard").addEventListener("click", () => createBoard());
+$("#undoBtn").addEventListener("click", undo);
+$("#addFree").addEventListener("click", () => { S.mode = "picker"; S.picker = { mode: "free", anchor: null }; renderPanel(); if (window.innerWidth < 1000) $("#panel").scrollIntoView({ behavior: "smooth" }); });
+
+/* ---------- connect banner ---------- */
+function renderBanner() {
+  const bn = $("#banner");
+  if (!S.connect) { bn.hidden = true; bn.replaceChildren(); return; }
+  const a = itemByKey(S.connect.from);
+  const kind = h("select", { "aria-label": "Connection type", on: { change: e => { S.connect.kind = e.target.value; } } },
+    ...["Feeds"].concat(LINKS).map(k => h("option", { value: k, text: k === "Feeds" ? "Feeds (cable or busbar)" : k })));
+  kind.value = S.connect.kind;
+  bn.hidden = false;
+  bn.replaceChildren(h("span", { text: "Connect " + trunc(itemLabel(a), 30) + ":" }), kind, h("span", { text: "then tap the other item." }), h("span", { class: "grow" }),
+    h("button", { type: "button", on: { click: () => { S.connect = null; refresh(); } } }, "Cancel"));
+}
+
+/* ---------- panel ---------- */
+function field(label, value, onCommit, opts) {
+  opts = opts || {};
+  let input;
+  if (opts.groups) {
+    input = h("select", {}, h("option", { value: "", text: "—" }), ...opts.groups.map(([g, list]) => h("optgroup", { label: g }, ...list.map(o => h("option", { value: o, text: o }))))) ;
+    if (value && !TYPES.includes(value)) input.append(h("option", { value, text: value }));
+    input.value = value || "";
+  } else if (opts.options) {
+    input = h("select", {}, ...opts.options.map(o => Array.isArray(o) ? h("option", { value: o[0], text: o[1] }) : h("option", { value: o, text: o || "—" })));
+    if (value && !opts.options.some(o => (Array.isArray(o) ? o[0] : o) === value)) input.append(h("option", { value, text: value }));
+    input.value = value || "";
+  } else input = h("input", { type: opts.type || "text", value: value || "", inputmode: opts.inputmode, placeholder: opts.ph || "", autocomplete: "off" });
+  input.addEventListener("change", () => onCommit(input.value.trim()));
+  return h("label", { class: opts.full ? "full" : "" }, label, input);
+}
+function setItem(k, prop) { return v => mutate(b => { const it = b.items.find(i => i.key === k); if (it && it[prop] !== v) it[prop] = v; }); }
+function setConn(id, prop) { return v => mutate(b => { const c = b.conns.find(x => x.id === id); if (c) c[prop] = v; }); }
+
+let lastPanel = "";
+function renderPanel() {
+  const P = $("#panel"); const b = S.board; if (!b) return;
+  const sig = S.mode + ":" + (S.sel || ""); if (sig !== lastPanel) { lastPanel = sig; P.scrollTop = 0; }
+  if (S.mode === "picker") return P.replaceChildren(...pickerView().filter(x => x != null && x !== false));
+  if (S.mode === "multi") return P.replaceChildren(...multiView().filter(x => x != null && x !== false));
+  if (S.mode === "co") return P.replaceChildren(...changeoverView().filter(x => x != null && x !== false));
+  if (S.mode === "details") return P.replaceChildren(...detailsView().filter(x => x != null && x !== false));
+  if (S.mode === "item" && itemByKey(S.sel)) return P.replaceChildren(...itemView(itemByKey(S.sel)).filter(x => x != null && x !== false));
+  S.mode = "overview"; P.replaceChildren(...overviewView().filter(x => x != null && x !== false));
+}
+
+function pickerView() {
+  const pk = S.picker || { mode: "free" }, anchor = itemByKey(pk.anchor);
+  const title = pk.mode === "below" ? "Add below " + trunc(itemLabel(anchor), 28) : pk.mode === "supply" ? "Add a supply to " + trunc(itemLabel(anchor), 24) : "Add an item";
+  const sub = pk.mode === "free" ? "It starts unconnected – then use Connect to wire it in." : "Pick what it is. You can change the type later.";
+  const pf = h("input", { type: "checkbox", style: "width:22px;height:22px" }); pf.checked = prefillOn();
+  pf.addEventListener("change", () => { try { localStorage.setItem("sldPrefill", pf.checked ? "on" : "off"); } catch (e) {} });
+  return [h("h2", { text: title }), h("p", { class: "sub", text: sub }),
+    h("label", { style: "display:flex;gap:10px;align-items:center;font-size:14px;margin:4px 0 6px" }, pf, "New boards come with a main switch and busbar"),
+    ...CATS.flatMap(([g, list]) => [h("h3", { text: g }), h("div", { class: "grid" }, ...list.map(t => { const btn = h("button", { type: "button", title: t, on: { click: () => addItem(t, pk.mode, pk.anchor) } }); btn.innerHTML = iconSvg(t); btn.append(h("span", { text: SHORT[t] || t })); return btn; }))]),
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { type: "button", on: { click: () => { S.mode = anchor ? "item" : "overview"; S.picker = null; renderPanel(); } } }, "Cancel"))];
+}
+
+function overviewView() {
+  const m = S.model, b = S.board;
+  const out = [h("h2", { text: b.name || "Untitled board" }), h("p", { class: "sub", text: b.items.length + " items · " + b.conns.length + " connections. Tap any symbol on the drawing to edit it." }),
+    h("div", { class: "row" },
+      h("button", { type: "button", class: "acc", on: { click: () => { S.mode = "picker"; S.picker = { mode: "free" }; renderPanel(); } } }, "+ Add item"),
+      h("button", { type: "button", on: { click: () => { S.mode = "details"; renderPanel(); } } }, "Board details"))];
+  const fix = h("ul", { class: "list" });
+  const all = m.issues.map(x => ["Fix", ...x]).concat(m.notes.map(x => ["Note", ...x]));
+  for (const [kind, k, msg] of all) fix.append(h("li", {}, h("span", { class: "grow", on: { click: () => { S.sel = k; S.mode = "item"; refresh(true); } } },
+    h("span", { class: "pill" + (kind === "Note" ? " info" : ""), text: kind }), h("b", { text: trunc(itemLabel(itemByKey(k)), 34) + " " }), msg)));
+  if (!all.length) fix.append(h("li", { class: "okmsg", text: b.items.length ? "Nothing to fix." : "Nothing here yet." }));
+  out.push(h("h3", { text: "To fix" }), fix);
+  const loose = h("ul", { class: "list" });
+  for (const it of m.loose) loose.append(h("li", {}, h("span", { class: "grow", on: { click: () => { S.sel = it.id; S.mode = "item"; refresh(true); } } }, h("b", { text: itemLabel(it) }), h("small", { text: SHORT[it.type] || it.type || "No type" }))));
+  if (!m.loose.length) loose.append(h("li", { class: "okmsg", text: "Everything is connected." }));
+  out.push(h("h3", { text: "Not connected yet" }), loose);
+  return out;
+}
+
+function itemView(it) {
+  const b = S.board, k = it.key;
+  const icon = h("span", { style: "width:40px;height:40px;flex:none;color:var(--ink)" }); icon.innerHTML = iconSvg(it.type);
+  const head = h("div", { style: "display:flex;gap:10px;align-items:center;margin-bottom:10px" }, icon,
+    h("div", { class: "grow" }, h("h2", { text: trunc(itemLabel(it), 40) }), h("div", { class: "sub", style: "margin:0", text: it.type || "No type" })),
+    h("button", { type: "button", class: "ghost", "aria-label": "Close", on: { click: () => { S.sel = null; S.mode = "overview"; refresh(); } } }, "✕"));
+  const del = h("button", { type: "button", class: "danger", on: { click: () => {
+    if (S.armDelete === k) { S.armDelete = null; deleteItem(k); return; }
+    S.armDelete = k; del.textContent = "Tap again to delete"; setTimeout(() => { if (S.armDelete === k) { S.armDelete = null; del.textContent = "Delete"; } }, 3500);
+  } } }, "Delete");
+  const actions = h("div", { class: "row" },
+    h("button", { type: "button", class: "acc", on: { click: () => { S.mode = "picker"; S.picker = { mode: "below", anchor: k }; renderPanel(); } } }, "Add below"),
+    h("button", { type: "button", on: { click: () => { S.mode = "picker"; S.picker = { mode: "supply", anchor: k }; renderPanel(); } } }, "Add supply"),
+    h("button", { type: "button", on: { click: () => { S.connect = { from: k, kind: METERISH.includes(it.type) ? "Meter on incoming cable" : it.type === "ATS" ? "ATS control" : "Feeds" }; refresh(); window.scrollTo({ top: 0, behavior: "smooth" }); } } }, "Connect"),
+    ["Busbar", "Switchboard / DB", "Main switch / ACB", "Isolator / switch", "Fuse-switch", "Circuit breaker – MCCB"].includes(it.type) ? h("button", { type: "button", on: { click: () => { S.mode = "multi"; S.picker = { anchor: k }; renderPanel(); } } }, "Add several") : null,
+    h("button", { type: "button", on: { click: () => duplicateItem(k) } }, "Duplicate"),
+    !["Switchboard / DB", "Busbar", "UPS", "Load / equipment", "Motor"].includes(it.type) ? null : h("button", { type: "button", on: { click: () => { S.mode = "co"; S.picker = { anchor: k }; renderPanel(); } } }, "Add changeover"),
+    del);
+  const sib = siblingsOf(k), si = sib ? sib.indexOf(k) : -1;
+  const mover = sib ? h("div", { class: "row", style: "margin-top:8px" },
+    h("button", { type: "button", disabled: si <= 0, on: { click: () => moveItem(k, -1) } }, "◀ Move left"),
+    h("button", { type: "button", disabled: si >= sib.length - 1, on: { click: () => moveItem(k, 1) } }, "Move right ▶")) : null;
+  const boards = b.items.filter(i => i.type === "Switchboard / DB" && i.key !== k);
+  const riser = (b.title || {}).layout === "riser";
+  const moreBox = h("details", { class: "more" }, h("summary", { text: "More details" }), h("div", { class: "form" },
+    field("Site label", it.label, setItem(k, "label"), { full: true }),
+    field("Your ID", it.tag, setItem(k, "tag"), { ph: "e.g. 1.3" }),
+    riser ? null : field("Level / floor", it.level, setItem(k, "level"), { ph: "e.g. Ground, Level 01" }),
+    field("Location", it.loc, setItem(k, "loc"), { full: true, ph: "e.g. Plant room, Level 1 – shown with the board outline" }),
+    field("Mounted inside", it.inside, setItem(k, "inside"), { options: [["", "— not inside a board"]].concat(boards.map(x => [x.key, trunc(itemLabel(x), 36)])), full: true }),
+    field("Order (left to right)", it.order, setItem(k, "order"), { type: "number", inputmode: "numeric" }),
+    field("Off-sheet ref", it.off, setItem(k, "off")),
+    field("Notes (not printed)", it.notes, setItem(k, "notes"), { full: true })));
+  if (S.more) moreBox.open = true;
+  moreBox.addEventListener("toggle", () => { S.more = moreBox.open; });
+  const nameF = field("Name (as shown)", it.name, setItem(k, "name"), { full: true }); addMic(nameF);
+  const assetF = field("Asset ID", it.asset, setItem(k, "asset"), { full: true }); addScan(assetF, k);
+  const form = h("div", { class: "form" },
+    field("Type", it.type, setItem(k, "type"), { groups: CATS, full: true }),
+    nameF,
+    field("Circuit no.", it.circ, setItem(k, "circ")),
+    field("Rating", it.rating, setItem(k, "rating"), { ph: "e.g. 160A/250A" }),
+    assetF,
+    riser ? field("Level / floor", it.level, setItem(k, "level"), { full: true, ph: "e.g. Ground, Level 01" }) : null);
+  const out = [head, actions, mover, h("h3", { text: "Details" }), form, moreBox, photoSection(it)];
+  // supplies
+  const ins = b.conns.filter(c => c.to === k);
+  out.push(h("h3", { text: ins.length > 1 ? "Supplies (" + ins.length + ")" : "Supply" }));
+  if ((it.type === "ATS" || it.type === "Manual changeover switch") && ins.length < 2) out.push(h("p", { class: "sub", text: "Add the second supply (Add supply, or Connect from it) and this draws as the full changeover pair with the interlock." }));
+  if (!ins.length) out.push(h("p", { class: "sub", text: "Nothing feeds this yet. Use Add supply, or Connect from the item above it." }));
+  for (const c of ins) out.push(connCard(c, "From", c.from));
+  const outs = b.conns.filter(c => c.from === k);
+  if (outs.length) {
+    out.push(h("h3", { text: "Feeds" }));
+    const ul = h("ul", { class: "list" });
+    for (const c of outs) ul.append(h("li", {}, h("span", { class: "grow", on: { click: () => { S.sel = c.to; refresh(true); } } }, h("b", { text: itemLabel(itemByKey(c.to)) }), h("small", { text: cableText(c) || (c.ins || "Cable details on that item") })),
+      h("button", { type: "button", class: "ghost", "aria-label": "Remove connection", on: { click: () => mutate(bb => { bb.conns = bb.conns.filter(x => x.id !== c.id); }) } }, "✕")));
+    out.push(ul);
+  }
+  const lk = b.links.filter(l => l.from === k || l.to === k);
+  if (lk.length) {
+    out.push(h("h3", { text: "Links" }));
+    const ul = h("ul", { class: "list" });
+    for (const l of lk) { const o = l.from === k ? l.to : l.from; ul.append(h("li", {}, h("span", { class: "grow", on: { click: () => { S.sel = o; refresh(true); } } }, h("b", { text: l.type }), h("small", { text: (l.from === k ? "→ " : "← ") + itemLabel(itemByKey(o)) })),
+      h("button", { type: "button", class: "ghost", "aria-label": "Remove link", on: { click: () => mutate(bb => { bb.links = bb.links.filter(x => x.id !== l.id); }) } }, "✕"))); }
+    out.push(ul);
+  }
+  return out;
+}
+function recentCables(c) {
+  const seen = new Map(), key = x => JSON.stringify([x.sets || "", x.cores || "", x.size || "", x.cond || "", x.ins || ""]);
+  for (const x of S.board.conns.slice().reverse()) { if (x.id === c.id || x.over || !cableText(x) || seen.has(key(x))) continue; seen.set(key(x), x); }
+  const mine = key(c), list = [...seen.values()].filter(x => key(x) !== mine).slice(0, 4);
+  if (!list.length) return null;
+  return h("div", { class: "chips" }, h("span", { class: "sub", style: "margin:0 4px 0 0", text: "Recent:" }), ...list.map(x => h("button", { type: "button", class: "chip", on: { click: () => mutate(b => { const t = b.conns.find(y => y.id === c.id); if (t) Object.assign(t, { sets: x.sets, cores: x.cores, size: x.size, cond: x.cond, ins: x.ins }); }) } }, trunc(cableText(x), 30))));
+}
+function connCard(c, word, otherKey) {
+  const id = c.id;
+  return h("div", { class: "card" },
+    h("div", { class: "head" }, h("span", { class: "grow", style: "cursor:pointer", on: { click: () => { S.sel = otherKey; refresh(true); } }, text: word + ": " + itemLabel(itemByKey(otherKey)) }),
+      h("button", { type: "button", class: "ghost", "aria-label": "Remove connection", on: { click: () => mutate(b => { b.conns = b.conns.filter(x => x.id !== id); }) } }, "✕")),
+    recentCables(c),
+    h("div", { class: "form" },
+      field("Insulation / type", c.ins, setConn(id, "ins"), { options: INS }),
+      field("Cores", c.cores, setConn(id, "cores"), { options: CORES }),
+      field("Size (mm²)", c.size, setConn(id, "size"), { inputmode: "decimal" }),
+      field("Sets in parallel", c.sets, setConn(id, "sets"), { type: "number", inputmode: "numeric" }),
+      field("Conductor", c.cond, setConn(id, "cond"), { options: COND }),
+    ),
+    (() => { const d = h("details", { class: "more" }, h("summary", { text: "Line style, label, text override" }), h("div", { class: "form" },
+      field("Line style", c.style || "Solid", setConn(id, "style"), { options: STYLE }),
+      field("Line label", c.label, setConn(id, "label"), { ph: "e.g. Supply 1" }),
+      field("Cable text override", c.over, setConn(id, "over"), { full: true, ph: "Only if the boxes above can't describe it" })));
+      if (S.moreCable || c.style === "Dashed" || c.label || c.over) d.open = true; d.addEventListener("toggle", () => { S.moreCable = d.open; }); return d; })());
+}
+
+function detailsView() {
+  const b = S.board, t = b.title || (b.title = {});
+  const setT = p => v => mutate(bb => { bb.title = bb.title || {}; bb.title[p] = v; if (p === "title" && v && /^Board \d+$/.test(bb.name || "")) bb.name = v; });
+  const out = [h("h2", { text: "Board details" }), h("p", { class: "sub", text: "These fill the title block on the PDF." }),
+    h("div", { class: "form" },
+      field("Board name (in this app)", b.name, v => mutate(bb => { bb.name = v || "Untitled board"; }), { full: true }),
+      field("Drawing title", t.title, setT("title"), { full: true }),
+      field("Drawing number", t.number, setT("number")),
+      field("Site / building", t.site, setT("site")),
+      field("Project", t.project, setT("project"), { full: true }),
+      field("Drawn by", t.drawnBy, setT("drawnBy")),
+      field("Checked by", t.checkedBy, setT("checkedBy")),
+      field("Company", t.company, setT("company"), { full: true }),
+      field("Sheet size", t.size || "A3", setT("size"), { options: Object.keys(SIZES) }),
+      field("Orientation", t.orient || "Landscape", setT("orient"), { options: ["Landscape", "Portrait"] }),
+      field("Line ends on unconnected items", t.tails === "show" ? "show" : "hide", setT("tails"), { options: [["hide", "Hide"], ["show", "Show"]], full: true }),
+      field("Drawing style", t.theme || "standard", setT("theme"), { options: Object.keys(THEMES).map(x => [x, THEMES[x].name]), full: true }),
+      field("Layout", t.layout || "standard", setT("layout"), { options: Object.keys(LAYOUTS).map(x => [x, LAYOUTS[x].name]), full: true }),
+      field("Levels, bottom to top (optional)", t.levels, setT("levels"), { full: true, ph: "e.g. Basement, Ground, Level 01, Level 02, Roof" }))];
+  out.push(h("p", { class: "sub", style: "margin-top:8px", text: "Riser layout puts the supply at the bottom and stacks boards on their floor. Set each board's Level / floor; levels are sorted automatically if you leave the list blank." }));
+  out.push(h("h3", { text: "Revisions" }));
+  const tbl = h("table", { class: "revtable" }, h("tr", {}, ...["Rev", "Date", "Description", ""].map(x => h("td", { style: "font-size:13px;color:var(--mute);font-weight:600", text: x }))));
+  (b.revs || []).forEach((r, i) => {
+    const inp = (p, w, type) => { const x = h("input", { type: type || "text", value: r[p] || "", style: "width:" + w }); x.addEventListener("change", () => mutate(bb => { bb.revs[i][p] = x.value.trim(); })); return h("td", {}, x); };
+    tbl.append(h("tr", {}, inp("rev", "56px"), inp("date", "130px", "date"), inp("desc", "100%"),
+      h("td", {}, h("button", { type: "button", class: "ghost", "aria-label": "Remove revision", on: { click: () => mutate(bb => { bb.revs.splice(i, 1); }) } }, "✕"))));
+  });
+  out.push(tbl, h("div", { class: "row", style: "margin-top:8px" },
+    h("button", { type: "button", on: { click: () => mutate(bb => { (bb.revs || (bb.revs = [])).push({ rev: "", date: new Date().toISOString().slice(0, 10), desc: "" }); }) } }, "+ Add revision"),
+    h("button", { type: "button", class: "acc", on: { click: () => { S.mode = "overview"; renderPanel(); } } }, "Done")));
+  return out;
+}
+
+/* ---------- scan, dictation, photos ---------- */
+function wrapInput(lab, ...extra) { const input = lab.querySelector("input"); const row = h("div", { class: "fieldrow" }); input.replaceWith(row); row.append(input, ...extra); return input; }
+function addMic(lab) {
+  if (!dictation) return;
+  const btn = h("button", { type: "button", "aria-label": "Dictate the name" }, "Speak");
+  const input = wrapInput(lab, btn);
+  btn.addEventListener("click", () => {
+    if (dictation.active()) { dictation.stop(); return; }
+    dictTarget = input; dictBtn = btn;
+    dictation.start().catch(e => { btn.textContent = "Speak"; dictTarget = null; if (e && e.code === "unavailable") btn.remove(); });
+  });
+}
+let zxingP = null;
+function loadZXing() {
+  if (window.ZXing) return Promise.resolve();
+  if (!zxingP) zxingP = new Promise((res, rej) => { const sc = document.createElement("script"); sc.src = "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"; sc.onload = res; sc.onerror = () => { zxingP = null; rej(new Error("load")); }; document.head.append(sc); });
+  return zxingP;
+}
+async function decodeImage(file) {
+  const bmp = await createImageBitmap(file);
+  if ("BarcodeDetector" in window) { try { const r = await new BarcodeDetector().detect(bmp); if (r && r.length) return r[0].rawValue; } catch (e) {} }
+  await loadZXing();
+  for (const max of [1400, 900, 2200]) {
+    const sc = Math.min(1, max / Math.max(bmp.width, bmp.height)), c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc); c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    try {
+      const hints = new Map(); hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      const reader = new ZXing.MultiFormatReader(); reader.setHints(hints);
+      const res = reader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(c))));
+      if (res) return res.getText();
+    } catch (e) {}
+  }
+  return null;
+}
+function addScan(lab, k) {
+  const fi = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true });
+  const btn = h("button", { type: "button", "aria-label": "Scan a barcode or QR code" }, "Scan");
+  const msg = h("span", { class: "fmsg" });
+  const input = wrapInput(lab, btn, fi); lab.append(msg);
+  btn.addEventListener("click", () => fi.click());
+  fi.addEventListener("change", async () => {
+    const f = fi.files[0]; fi.value = ""; if (!f) return;
+    msg.textContent = "Reading the code…"; msg.className = "fmsg"; btn.disabled = true;
+    try {
+      const code = await decodeImage(f); if (!code) throw 0;
+      input.value = code.trim(); msg.textContent = "Scanned: " + code.trim();
+      setTimeout(() => input.dispatchEvent(new Event("change")), 600);
+    } catch (e) { msg.textContent = "Couldn't find a barcode or QR code in that photo. Try closer, square-on and in good light, or type it in."; msg.className = "fmsg err"; }
+    finally { btn.disabled = false; }
+  });
+}
+async function shrink(file) {
+  const bmp = await createImageBitmap(file), sc = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc); c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return await new Promise((res, rej) => c.toBlob(x => x ? res(x) : rej(new Error("jpeg")), "image/jpeg", 0.85));
+}
+function photoSection(it) {
+  if (!assetsApi) return null;
+  const k = it.key, ids = it.photos || [];
+  const grid = h("div", { class: "photos" });
+  for (const id of ids) {
+    const img = h("img", { src: (window.__photoUrl && __photoUrl(id)) || "/_blob/" + id, alt: "Photo of " + itemLabel(it), loading: "lazy" });
+    img.addEventListener("error", () => { img.alt = "Photo unavailable"; });
+    const rm = h("button", { type: "button" }, "Remove");
+    rm.addEventListener("click", async () => {
+      if (rm.dataset.arm !== "1") { rm.dataset.arm = "1"; rm.textContent = "Sure?"; setTimeout(() => { rm.dataset.arm = ""; rm.textContent = "Remove"; }, 3000); return; }
+      mutate(b => { const x = b.items.find(i => i.key === k); if (x) x.photos = (x.photos || []).filter(p => p !== id); });
+      try { await assetsApi.delete(id); } catch (e) {}
+    });
+    grid.append(h("figure", {}, img, rm));
+  }
+  const fi = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true });
+  const msg = h("p", { class: "sub" });
+  const add = h("button", { type: "button" }, "+ Add photo");
+  add.addEventListener("click", () => fi.click());
+  fi.addEventListener("change", async () => {
+    const f = fi.files[0]; fi.value = ""; if (!f) return;
+    add.disabled = true; msg.textContent = "Uploading…";
+    try { const blob = await shrink(f); const r = await assetsApi.upload(blob, { type: "image/jpeg" }); mutate(b => { const x = b.items.find(i => i.key === k); if (x) x.photos = (x.photos || []).concat(r.id); }); }
+    catch (e) { msg.textContent = e && e.code === "quota_or_state" ? "Photo storage is full – remove some photos first." : e && e.code === "too_large" ? "That photo is too large." : "Couldn't upload that photo."; add.disabled = false; }
+  });
+  return h("div", {}, h("h3", { text: "Photos" + (ids.length ? " (" + ids.length + ")" : "") }), grid, h("div", { class: "row", style: "margin-top:8px" }, add), fi, msg);
+}
+
+/* ---------- asset summary ---------- */
+const SUMMARY_COLS = ["Your ID", "Type", "Name", "Circuit", "Rating", "Asset ID", "Site label", "Mounted in", "Location", "Level", "Fed from", "Cable", "Photos", "Notes"];
+function assetRows(b) {
+  const m = build(b), byKey = new Map(b.items.map(i => [i.key, i]));
+  const nameOf = k => { const x = byKey.get(k); if (!x) return ""; const base = x.name || x.tag || SHORT[x.type] || x.type; return base + (x.circ && !x.name && base !== x.circ ? " " + x.circ : ""); };
+  const inc = new Map(); for (const c of m.conns) (inc.get(c.to) || inc.set(c.to, []).get(c.to)).push(c);
+  return b.items.map(it => {
+    const cs = inc.get(it.key) || [], enc = byKey.get(it.inside);
+    return { "Your ID": it.tag || "", "Type": SHORT[it.type] || it.type || "", "Name": it.name || "", "Circuit": it.circ || "", "Rating": it.rating || "", "Asset ID": it.asset || "", "Site label": it.label || "",
+      "Mounted in": nameOf(it.inside), "Location": it.loc || (enc && enc.loc) || "", "Level": m.levelOf.get(it.key) || "",
+      "Fed from": cs.map(c => nameOf(c.from)).join("; "), "Cable": cs.map(c => (m.cableRef.get(c) ? "(" + m.cableRef.get(c) + ") " : "") + cableText(c)).filter(x => x.trim()).join("; "),
+      "Photos": (it.photos || []).length ? String((it.photos || []).length) : "", "Notes": it.notes || "" };
+  });
+}
+function exportSummary() {
+  const b = S.board; if (!b) return;
+  const rows = assetRows(b), esc = v => /[",\n]/.test(v) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
+  const csv = "\ufeff" + [SUMMARY_COLS.join(",")].concat(rows.map(r => SUMMARY_COLS.map(c => esc(r[c] || "")).join(","))).join("\r\n");
+  const msg = h("div", { class: "msg" });
+  const name = ((b.title && b.title.number ? b.title.number + " " : "") + (b.name || "Board")).replace(/[^\w .()-]+/g, "").trim().slice(0, 70) + " asset summary.csv";
+  modal("Asset summary", h("p", { text: rows.length + " assets with type, ratings, asset IDs, location, level, what feeds them and the cable. Opens in Excel or Google Sheets." }), msg,
+    h("div", { class: "row" }, h("button", { type: "button", on: { click: closeModal } }, "Close"), h("button", { type: "button", class: "acc", on: { click: () => saveFile(name, csv, msg) } }, "Download CSV")));
+}
+
+/* ---------- menu ---------- */
+const menu = $("#menu");
+$("#menuBtn").addEventListener("click", e => { e.stopPropagation(); menu.hidden = !menu.hidden; $("#menuBtn").setAttribute("aria-expanded", String(!menu.hidden)); });
+document.addEventListener("click", e => { if (!menu.hidden && !menu.contains(e.target)) { menu.hidden = true; $("#menuBtn").setAttribute("aria-expanded", "false"); } });
+menu.addEventListener("click", e => {
+  const a = e.target.closest("[data-act]"); if (!a) return; menu.hidden = true;
+  const act = a.dataset.act;
+  if (act === "details") { if (S.board) { S.mode = "details"; renderPanel(); } }
+  if (act === "import") openImport();
+  if (act === "backup") backup();
+  if (act === "summary") exportSummary();
+  if (act === "restore") $("#fileIn").click();
+  if (act === "dup" && S.board) { const c = clean(S.board); c.id = rid(); c.name = (c.name || "Board") + " (copy)"; createBoard(c); }
+  if (act === "delete" && S.board) confirmDelete();
+});
+function modal(title, ...body) { $("#dialog").replaceChildren(h("h2", { text: title }), ...body); $("#modal").hidden = false; }
+function closeModal() { $("#modal").hidden = true; }
+$("#modal").addEventListener("click", e => { if (e.target.id === "modal") closeModal(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { if (!$("#modal").hidden) closeModal(); else if (S.connect) { S.connect = null; refresh(); } } });
+function confirmDelete() {
+  const b = S.board;
+  modal("Delete “" + trunc(b.name, 40) + "”?", h("p", { text: "This removes the board and its drawing. Download a backup first if you might want it again." }),
+    h("div", { class: "row" }, h("button", { type: "button", on: { click: closeModal } }, "Keep it"),
+      h("button", { type: "button", class: "acc", on: { click: async () => {
+        S.boards = S.boards.filter(x => x.id !== b.id); closeModal();
+        await removeBoardStore(b.id);
+        S.board = null; if (S.boards.length) openBoard(S.boards[0].id); else refresh();
+      } } }, "Delete")));
+}
+
+/* ---------- backup ---------- */
+async function saveFile(filename, data, msgEl) {
+  if (!downloads) { if (msgEl) { msgEl.textContent = "Downloads aren't available here – open this app in Claude in a web browser."; msgEl.className = "msg err"; } return false; }
+  try { await downloads.save({ filename, data }); if (msgEl) { msgEl.textContent = "Saved " + filename; msgEl.className = "msg"; } return true; }
+  catch (e) {
+    const t = { declined: "Download cancelled.", rate_limited: "Another download is waiting – try again in a moment.", host_unavailable: "This app can't save files here – open it in a web browser or on a computer.", too_large: "The file is too large." }[e && e.code] || "Couldn't download the file.";
+    if (msgEl) { msgEl.textContent = t; msgEl.className = "msg err"; }
+    return false;
+  }
+}
+function backup() {
+  const msg = h("div", { class: "msg" });
+  modal("Download backup", h("p", { text: "One file with all " + S.boards.length + " boards. Keep it somewhere safe – you can restore it from the More menu." }), msg,
+    h("div", { class: "row" }, h("button", { type: "button", on: { click: closeModal } }, "Close"),
+      h("button", { type: "button", class: "acc", on: { click: () => saveFile("sld-boards-" + new Date().toISOString().slice(0, 10) + ".json", JSON.stringify({ app: "SLD Builder", version: 1, boards: S.boards }, null, 1), msg) } }, "Download")));
+}
+$("#fileIn").addEventListener("change", async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    const list = (data.boards || [data]).filter(b => b && Array.isArray(b.items));
+    if (!list.length) throw 0;
+    for (const b of list) { const c = clean(b); if (S.boards.some(x => x.id === c.id)) c.id = rid(); c.conns = c.conns || []; c.links = c.links || []; c.title = c.title || {}; c.revs = c.revs || []; S.boards.push(c); if (storeMode === "db") { try { await col.doc(c.id).set(c); } catch (e2) {} } }
+    if (storeMode !== "db") scheduleSave();
+    openBoard(S.boards[S.boards.length - 1].id);
+    modal("Restored", h("p", { text: list.length + " board" + (list.length > 1 ? "s" : "") + " added." }), h("button", { type: "button", class: "acc", on: { click: closeModal } }, "OK"));
+  } catch (err) { modal("Couldn't restore", h("p", { text: "That file isn't an SLD Builder backup." }), h("button", { type: "button", on: { click: closeModal } }, "OK")); }
+});
+
+/* ---------- Google Sheet import ---------- */
+function tableFrom(values) {
+  if (!values || !values.length) return [];
+  const head = values[0].map(x => String(x || "").trim().toLowerCase());
+  return values.slice(1).map(r => { const o = {}; head.forEach((x, j) => { o[x] = String(r[j] ?? "").trim(); }); return o; });
+}
+const pick = (o, ...keys) => { for (const k of keys) for (const x in o) if (x.startsWith(k)) return o[x]; return ""; };
+function openImport() {
+  const inp = h("input", { type: "url", placeholder: "Paste the Google Sheets link", autocomplete: "off" });
+  const msg = h("div", { class: "msg" });
+  const go = h("button", { type: "button", class: "acc" }, "Import");
+  go.addEventListener("click", async () => {
+    const m = inp.value.match(/\/d\/([a-zA-Z0-9_-]{20,})/); const id = m ? m[1] : (/^[a-zA-Z0-9_-]{20,}$/.test(inp.value.trim()) ? inp.value.trim() : null);
+    if (!id) { msg.textContent = "That doesn't look like a Google Sheets link."; msg.className = "msg err"; return; }
+    if (!mcp) { msg.textContent = "Google Sheets can only be read when this app is open in Claude."; msg.className = "msg err"; return; }
+    go.disabled = true; msg.textContent = "Reading the sheet…"; msg.className = "msg";
+    try {
+      const get = async r => { const res = await mcp.callTool("Google Sheets", "get_values", { spreadsheetId: id, range: r }, { cache: false }); const p = res.payload || {}; return p.values || (p.content && p.content.values) || []; };
+      let b = null;
+      const av = await get("Assets!A1:N1000").catch(() => null);
+      if (av && av.length && av[0].some(x => /^fed from$/i.test(String(x || "").trim()))) {
+        let rows = av, title = "";
+        if (av.length < 2) { const ex = await get("Example!A1:N1000").catch(() => []); if (ex.length > 1) { rows = ex; title = "Example board"; } }
+        b = simpleToBoard(rows, title);
+      } else {
+        const iv = await get("Items!A1:L500");
+        const [cv, lv, tv] = await Promise.all([get("Connections!A1:L500"), get("Links!A1:E300").catch(() => []), get("'Title block'!A1:D40").catch(() => [])]);
+        b = sheetToBoard(iv, cv, lv, tv);
+      }
+      if (!b.items.length) throw { code: "empty" };
+      closeModal(); createBoard(b); S.mode = "overview"; refresh();
+    } catch (e) {
+      const t = { needs_reauth: "Reconnect Google Sheets in claude.ai Settings → Connectors, then try again.", server_not_connected: "Add the Google Sheets connector in claude.ai Settings → Connectors first.", approval_required: "Choose Allow when Claude asks, then press Import again.", not_in_manifest: "Reading Google Sheets is switched off for this app.", tool_error: "Google couldn't read that sheet. Check the link and that it has an Assets tab.", empty: "That sheet has no rows to import." }[e && e.code] || "Couldn't read the sheet" + (e && e.message ? ": " + e.message : ".");
+      msg.textContent = t; msg.className = "msg err";
+    } finally { go.disabled = false; }
+  });
+  modal("Import from Google Sheet", h("p", { text: "Use a sheet made from the SLD data template. It becomes a new board here; the sheet isn't changed." }), inp, msg,
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { type: "button", on: { click: closeModal } }, "Cancel"), go));
+  setTimeout(() => inp.focus(), 50);
+}
+/* ---------- simple one-tab sheet (Assets) ---------- */
+const SIMPLE_TYPES = { "transformer": "Source – Transformer", "generator": "Source – Generator", "generator connection point": "Source – Generator connection", "solar / inverter": "Source – Solar / inverter", "battery / bess": "Source – Battery storage", "supply from another sld": "Source – Off-sheet supply", "msb": "Switchboard / DB", "mssb": "Switchboard / DB", "db": "Switchboard / DB", "manual changeover": "Manual changeover switch", "mccb": "Circuit breaker – MCCB", "mcb": "Circuit breaker – MCB", "ct": "Current transformer (CT)", "to another sld": "Off-sheet reference" };
+function simpleType(s) {
+  const k = String(s || "").trim().toLowerCase(); if (!k) return "Load / equipment";
+  if (SIMPLE_TYPES[k]) return SIMPLE_TYPES[k];
+  const t = TYPES.find(x => x.toLowerCase() === k) || TYPES.find(x => (SHORT[x] || "").toLowerCase() === k);
+  return t || "Load / equipment";
+}
+const CHANGEOVER_TYPES = ["ATS", "Manual changeover switch"];
+const INCOMER_TYPES = ["Main switch / ACB", "Isolator / switch", "Fuse-switch"];
+const FANOUT_TYPES = ["Main switch / ACB", "Isolator / switch", "Fuse-switch", "ATS", "Manual changeover switch", "Bus tie / coupler"];
+const OUTSIDE_TYPES = ["Switchboard / DB", "Load / equipment", "Motor", "UPS", "Off-sheet reference", "Load bank connection"];
+function simpleToBoard(vals, title) {
+  const b = newBoard(title || "Imported board");
+  const rows = [], byId = new Map();
+  for (const r of tableFrom(vals)) {
+    const id = pick(r, "id"); if (!id || byId.has(id)) continue;
+    const o = { id, kind: pick(r, "type"), type: simpleType(pick(r, "type")), name: pick(r, "name").replace(/\s*\n\s*/g, " "), rating: pick(r, "rating"), circ: pick(r, "circuit"),
+      from: pick(r, "fed from"), cable: pick(r, "cable"), from2: pick(r, "second supply"), cable2: pick(r, "second cable"), level: pick(r, "level"), inside: pick(r, "mounted"), asset: pick(r, "asset"), notes: pick(r, "notes") };
+    rows.push(o); byId.set(id, o);
+  }
+  const ok = id => id && byId.has(id);
+  // a second supply on anything but a changeover gets a manual changeover in front of it
+  for (const r of rows.slice()) {
+    if (!r.from2 || CHANGEOVER_TYPES.includes(r.type)) continue;
+    let cid = r.id + "-CO"; while (byId.has(cid)) cid += "'";
+    const co = { id: cid, kind: "Manual changeover", type: "Manual changeover switch", name: "", rating: "", circ: "", from: r.from, cable: r.cable, from2: r.from2, cable2: r.cable2, level: r.level, inside: r.inside, asset: "", notes: "", synthetic: true };
+    rows.splice(rows.indexOf(r), 0, co); byId.set(cid, co);
+    r.from = cid; r.cable = ""; r.from2 = ""; r.cable2 = "";
+  }
+  const isMeter = r => METERISH.includes(r.type);
+  const isBoard = r => r.type === "Switchboard / DB";
+  const canSitInside = r => !r.cable && !r.cable2 && !OUTSIDE_TYPES.includes(r.type) && !/^Source/.test(r.type);
+  const kidsOf = id => rows.filter(r => !isMeter(r) && r.from === id);
+  // where things are mounted
+  const inside = new Map();
+  for (const r of rows) if (ok(r.inside) && r.inside !== r.id) inside.set(r.id, r.inside);
+  for (const B of rows.filter(isBoard)) for (const k of kidsOf(B.id)) if (!inside.has(k.id) && canSitInside(k)) inside.set(k.id, B.id);
+  for (let pass = 0; pass < 30; pass++) {
+    let changed = false;
+    for (const r of rows) {
+      if (inside.has(r.id) || isMeter(r) || !canSitInside(r) || !ok(r.from)) continue;
+      const p = byId.get(r.from); const enc = isBoard(p) ? null : inside.get(p.id);
+      if (enc) { inside.set(r.id, enc); changed = true; }
+    }
+    if (!changed) break;
+  }
+  // supply edges, in row order
+  let edges = [];
+  for (const r of rows) {
+    if (isMeter(r)) continue;
+    if (ok(r.from) && r.from !== r.id) edges.push({ from: r.from, to: r.id, cable: r.cable });
+    if (ok(r.from2) && r.from2 !== r.id) edges.push({ from: r.from2, to: r.id, cable: r.cable2 });
+  }
+  const extra = [];
+  const addBus = (after, enc) => { const id = "\u0000bus:" + after; const bus = { id, type: "Busbar", name: "", rating: "", circ: "", level: "", asset: "", notes: "", synthetic: true }; extra.push({ after, bus }); byId.set(id, bus); if (enc) inside.set(id, enc); return id; };
+  // boards with contents: incoming supply goes to the main switch (if any), the rest hang off a busbar
+  for (const B of rows.filter(isBoard)) {
+    const kids = kidsOf(B.id).filter(k => inside.get(k.id) === B.id || !canSitInside(k));
+    if (!kids.length) continue;
+    const incoming = edges.filter(e => e.to === B.id);
+    const inc = incoming.length ? kids.find(k => INCOMER_TYPES.includes(k.type) && inside.get(k.id) === B.id) : null;
+    const rest = kids.filter(k => k !== inc);
+    edges = edges.filter(e => !(e.from === B.id && kids.some(k => k.id === e.to)));
+    let src = inc ? inc.id : null;
+    let target = inc ? inc.id : null;
+    let busId = null;
+    if (rest.length >= 2) { busId = addBus(inc ? inc.id : B.id, B.id); if (!target) target = busId; if (src) edges.push({ from: src, to: busId, cable: "" }); src = busId; }
+    else if (rest.length === 1 && !target) target = rest[0].id;
+    for (const e of incoming) e.to = target || B.id;
+    if (target === null && incoming.length === 0) { /* enclosure with no supply listed */ }
+    for (const k of rest) {
+      const old = rows.find(r => r.id === k.id);
+      if (src) edges.push({ from: src, to: k.id, cable: old.cable });
+      else if (k.id !== target) { /* no supply into the board: leave as a root */ }
+    }
+    inside.delete(B.id);
+  }
+  // switchgear feeding two or more things gets a busbar under it
+  for (const r of rows) {
+    if (!FANOUT_TYPES.includes(r.type)) continue;
+    const out = edges.filter(e => e.from === r.id && byId.get(e.to) && byId.get(e.to).type !== "Busbar");
+    if (out.length < 2) continue;
+    const busId = addBus(r.id, inside.get(r.id));
+    for (const e of out) e.from = busId;
+    edges.push({ from: r.id, to: busId, cable: "" });
+  }
+  // items
+  const key = new Map(), list = [];
+  for (const r of rows) { list.push(r); for (const x of extra.filter(x => x.after === r.id)) list.push(x.bus); }
+  for (const x of extra) if (!list.includes(x.bus)) list.push(x.bus);
+  for (const r of list) key.set(r.id, rid());
+  for (const r of list) {
+    b.items.push({ key: key.get(r.id), tag: r.synthetic ? "" : r.id, type: r.type, name: r.name || "", circ: r.circ || "", rating: r.rating || "", label: "", asset: r.asset || "", loc: "", level: r.level || "",
+      inside: "", order: "", off: "", notes: r.notes || "" });
+  }
+  for (const it of b.items) { const r = list.find(x => key.get(x.id) === it.key); const enc = inside.get(r.id); it.inside = enc && key.has(enc) ? key.get(enc) : ""; }
+  // edges in a stable order: sort by the row position of the item they feed
+  const pos = new Map(list.map((r, i) => [r.id, i]));
+  edges.sort((x, y) => (pos.get(x.to) - pos.get(y.to)) || 0);
+  for (const e of edges) {
+    if (!key.has(e.from) || !key.has(e.to)) continue;
+    b.conns.push({ id: rid(), from: key.get(e.from), to: key.get(e.to), sets: "", cores: "", size: "", cond: "", ins: e.cable ? "" : "Busbar / internal", style: "Solid", label: "", over: e.cable || "" });
+  }
+  // meters sit on the incoming supply of the item they're fed from
+  for (const m of rows.filter(isMeter)) {
+    if (!ok(m.from)) continue;
+    b.links.push({ id: rid(), from: key.get(m.id), to: key.get(m.from), type: "Meter on incoming cable" });
+    const it = b.items.find(i => i.key === key.get(m.id));
+    if (!it.inside) { const t = byId.get(m.from); const enc = inside.get(t.id) || (isBoard(t) && kidsOf(t.id).length ? t.id : ""); if (enc && key.has(enc)) it.inside = key.get(enc); }
+  }
+  const msb = rows.find(r => /^msb$/i.test(r.kind)) || rows.find(isBoard);
+  b.name = title || (msb && (msb.name || msb.id)) || "Imported board";
+  b.title.title = b.name;
+  return b;
+}
+function sheetToBoard(iv, cv, lv, tv) {
+  const b = newBoard("Imported board"), map = new Map();
+  for (const r of tableFrom(iv)) {
+    const tag = pick(r, "item id"); if (!tag || map.has(tag)) continue;
+    const it = { key: rid(), tag, type: pick(r, "type"), name: pick(r, "name").replace(/\s*\n\s*/g, " "), circ: pick(r, "circuit"), rating: pick(r, "rating"), label: pick(r, "site label").replace(/\s*\n\s*/g, " "), asset: pick(r, "asset"), loc: pick(r, "location"), inside: pick(r, "inside"), order: pick(r, "order"), off: pick(r, "off-sheet"), notes: pick(r, "notes") };
+    map.set(tag, it.key); b.items.push(it);
+  }
+  for (const it of b.items) it.inside = map.get(it.inside) || "";
+  for (const r of tableFrom(cv)) {
+    const f = map.get(pick(r, "from")), t = map.get(pick(r, "to")); if (!f || !t) continue;
+    b.conns.push({ id: rid(), from: f, to: t, sets: pick(r, "sets"), cores: pick(r, "cores"), size: pick(r, "size"), cond: pick(r, "conductor"), ins: pick(r, "insulation"), style: pick(r, "line style") || "Solid", label: pick(r, "line label"), over: pick(r, "cable text") });
+  }
+  for (const r of tableFrom(lv)) { const f = map.get(pick(r, "from")), t = map.get(pick(r, "to")); if (f && t) b.links.push({ id: rid(), from: f, to: t, type: pick(r, "link type") || "Other" }); }
+  const tb = {}; let inRev = false;
+  for (const r of (tv || [])) {
+    const a = String(r[0] ?? "").trim(), v = String(r[1] ?? "").trim();
+    if (a.toLowerCase() === "rev") { inRev = true; continue; }
+    if (inRev) { if (a) b.revs.push({ rev: a, date: v, desc: String(r[2] ?? "").trim() }); } else if (a) tb[a.toLowerCase()] = v;
+  }
+  b.title = { title: tb["drawing title"] || "", number: tb["drawing number"] || "", site: tb["site / building"] || "", drawnBy: tb["drawn by"] || "", checkedBy: tb["checked by"] || "", company: tb["company"] || "", size: SIZES[tb["sheet size"]] ? tb["sheet size"] : "A3", orient: /portrait/i.test(tb["orientation"] || "") ? "Portrait" : "Landscape" };
+  const board = b.items.find(i => i.type === "Switchboard / DB" && i.name);
+  b.name = b.title.title || (board && board.name) || "Imported board";
+  return b;
+}
+
+/* ---------- PDF ---------- */
+const WIN = { "–": 150, "—": 151, "‘": 145, "’": 146, "“": 147, "”": 148, "…": 133, "•": 149, "€": 128 };
+function pdfStr(s) {
+  let out = "";
+  for (const ch of String(s)) {
+    let c = ch.charCodeAt(0);
+    if (WIN[ch]) c = WIN[ch]; else if (ch === "→") { out += "->"; continue; } else if (ch === "²") { out += "2"; continue; } else if (ch === "³") { out += "3"; continue; } else if (c > 255 || (c < 32)) c = 63;
+    const x = String.fromCharCode(c);
+    out += (x === "(" || x === ")" || x === "\\") ? "\\" + x : x;
+  }
+  return "(" + out + ")";
+}
+const mctx = document.createElement("canvas").getContext("2d");
+function textW(s, size, bold) { mctx.font = (bold ? "bold " : "") + size + "px Helvetica, Arial, sans-serif"; return mctx.measureText(String(s)).width; }
+function rgb(c) {
+  if (!c || c === "none" || c === "transparent") return null;
+  let m = c.match(/^#([0-9a-f]{3})$/i); if (m) c = "#" + m[1].split("").map(x => x + x).join("");
+  m = c.match(/^#([0-9a-f]{6})$/i); if (!m) return [0, 0, 0];
+  const n = parseInt(m[1], 16); return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255].map(v => +v.toFixed(3));
+}
+const f2 = v => +(+v).toFixed(2);
+function pathOps(d) {
+  const t = d.match(/[a-zA-Z]|-?\d*\.?\d+(?:e[-+]?\d+)?/g) || []; let i = 0, cmd = "", x = 0, y = 0, sx = 0, sy = 0; const o = [];
+  const n = () => parseFloat(t[i++]);
+  while (i < t.length) {
+    if (/[a-zA-Z]/.test(t[i])) cmd = t[i++];
+    else if (cmd === "Z" || cmd === "z" || !cmd) { i++; continue; }
+    switch (cmd) {
+      case "M": x = n(); y = n(); sx = x; sy = y; o.push(f2(x) + " " + f2(y) + " m"); cmd = "L"; break;
+      case "m": x += n(); y += n(); sx = x; sy = y; o.push(f2(x) + " " + f2(y) + " m"); cmd = "l"; break;
+      case "L": x = n(); y = n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "l": x += n(); y += n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "H": x = n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "h": x += n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "V": y = n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "v": y += n(); o.push(f2(x) + " " + f2(y) + " l"); break;
+      case "C": { const a = [n(), n(), n(), n(), n(), n()]; x = a[4]; y = a[5]; o.push(a.map(f2).join(" ") + " c"); break; }
+      case "c": { const a = [n(), n(), n(), n(), n(), n()]; o.push([x + a[0], y + a[1], x + a[2], y + a[3], x + a[4], y + a[5]].map(f2).join(" ") + " c"); x += a[4]; y += a[5]; break; }
+      case "Z": case "z": o.push("h"); x = sx; y = sy; break;
+      default: i++;
+    }
+  }
+  return o.join("\n");
+}
+function svgOps(node, ctx, out) {
+  const a = k => node.getAttribute(k);
+  const c = Object.assign({}, ctx);
+  for (const k of ["stroke", "fill", "stroke-width", "stroke-dasharray", "font-size", "font-weight", "text-anchor", "paint-order"]) if (a(k) !== null) c[k] = a(k);
+  const tag = node.tagName.toLowerCase();
+  if (tag === "title" || (node.getAttribute("class") || "") === "hit") return;
+  if (tag === "svg" || tag === "g") { for (const ch of node.children) svgOps(ch, c, out); return; }
+  const fillC = rgb(c.fill), strokeC = rgb(c.stroke);
+  if (tag === "text") {
+    const s = node.textContent; if (!s || !fillC) return;
+    const fs = parseFloat(c["font-size"] || 12), bold = +(c["font-weight"] || 400) >= 600 || c["font-weight"] === "bold";
+    let x = parseFloat(a("x") || 0); const y = parseFloat(a("y") || 0);
+    const w = textW(s, fs, bold) * 0.86;
+    if (c["text-anchor"] === "middle") x -= w / 2; else if (c["text-anchor"] === "end") x -= w;
+    const tm = " Tf 86 Tz 1 0 0 -1 " + f2(x) + " " + f2(y) + " Tm " + pdfStr(s) + " Tj ET";
+    if (c["paint-order"] === "stroke" && strokeC) out.push("q " + strokeC.join(" ") + " RG " + f2(c["stroke-width"] || 3) + " w 1 j [] 0 d BT 1 Tr /" + (bold ? "F2" : "F1") + " " + f2(fs) + tm + " Q");
+    out.push(fillC.join(" ") + " rg BT 0 Tr /" + (bold ? "F2" : "F1") + " " + f2(fs) + tm);
+    return;
+  }
+  let geom = "";
+  if (tag === "path") geom = pathOps(a("d") || "");
+  else if (tag === "rect") geom = [a("x"), a("y"), a("width"), a("height")].map(v => f2(v || 0)).join(" ") + " re";
+  else if (tag === "circle") {
+    const cx = +a("cx"), cy = +a("cy"), r = +a("r"), k = 0.5523 * r;
+    geom = [`${f2(cx + r)} ${f2(cy)} m`, `${f2(cx + r)} ${f2(cy + k)} ${f2(cx + k)} ${f2(cy + r)} ${f2(cx)} ${f2(cy + r)} c`, `${f2(cx - k)} ${f2(cy + r)} ${f2(cx - r)} ${f2(cy + k)} ${f2(cx - r)} ${f2(cy)} c`,
+      `${f2(cx - r)} ${f2(cy - k)} ${f2(cx - k)} ${f2(cy - r)} ${f2(cx)} ${f2(cy - r)} c`, `${f2(cx + k)} ${f2(cy - r)} ${f2(cx + r)} ${f2(cy - k)} ${f2(cx + r)} ${f2(cy)} c`, "h"].join("\n");
+  } else return;
+  if (!geom) return;
+  const dash = c["stroke-dasharray"] && c["stroke-dasharray"] !== "none" ? "[" + c["stroke-dasharray"].split(/[\s,]+/).map(f2).join(" ") + "] 0 d" : "[] 0 d";
+  const op = fillC && strokeC ? "B" : fillC ? "f" : strokeC ? "S" : null; if (!op) return;
+  out.push("q " + (fillC ? fillC.join(" ") + " rg " : "") + (strokeC ? strokeC.join(" ") + " RG " + f2(c["stroke-width"] || 1) + " w " + dash + " " : "") + "\n" + geom + "\n" + op + " Q");
+}
+function schedulePages(b, pw, ph, k, mar, size) {
+  const cols = ["Your ID", "Type", "Name", "Circuit", "Rating", "Asset ID", "Mounted in", "Location", "Level", "Fed from", "Cable"];
+  const fr = [0.06, 0.09, 0.15, 0.05, 0.07, 0.09, 0.1, 0.1, 0.06, 0.1, 0.13];
+  const rows = assetRows(b), fs = 7.5 * Math.min(k, 1.4), rh = fs * 1.75, tw = pw - 2 * mar - 20, x0 = mar + 10;
+  const fitT = (str, w, bold) => { str = String(str || ""); while (str.length > 1 && textW(str, fs, bold) * 0.98 > w) str = str.slice(0, -2) + "…"; return str; };
+  const out = [], top = ph - mar - 30, bottom = mar + 24, per = Math.max(5, Math.floor((top - 40 - bottom) / rh));
+  const t = b.title || {};
+  for (let p = 0; p * per < Math.max(rows.length, 1); p++) {
+    const ops = [], tx = (x, y, sz, bold, str, grey) => ops.push((grey ? "0.4 0.4 0.4" : "0 0 0") + " rg BT /" + (bold ? "F2" : "F1") + " " + f2(sz) + " Tf " + f2(x) + " " + f2(y) + " Td " + pdfStr(str) + " Tj ET");
+    ops.push("q 0 0 0 RG " + f2(1.2 * k) + " w " + [mar, mar, pw - 2 * mar, ph - 2 * mar].map(f2).join(" ") + " re S Q");
+    tx(x0, top, 13 * Math.min(k, 1.4), true, "ASSET SCHEDULE – " + (t.title || b.name || "Board"));
+    tx(x0, top - 14 * Math.min(k, 1.4), 8 * Math.min(k, 1.4), false, [t.number ? "Drawing " + t.number : "", t.site, rows.length + " assets"].filter(Boolean).join("   ·   "), true);
+    let y = top - 40, cx = x0;
+    ops.push("q 0.93 0.93 0.93 rg " + [x0 - 4, y - rh * 0.35, tw + 8, rh].map(f2).join(" ") + " re f Q");
+    cols.forEach((c, i) => { tx(cx, y, fs, true, fitT(c, fr[i] * tw - 4, true)); cx += fr[i] * tw; });
+    for (const r of rows.slice(p * per, (p + 1) * per)) {
+      y -= rh; cx = x0;
+      ops.push("q 0.85 0.85 0.85 RG 0.4 w " + f2(x0 - 4) + " " + f2(y + rh * 0.65) + " m " + f2(x0 + tw + 4) + " " + f2(y + rh * 0.65) + " l S Q");
+      cols.forEach((c, i) => { tx(cx, y, fs, i === 2, fitT(r[c], fr[i] * tw - 4, i === 2)); cx += fr[i] * tw; });
+    }
+    tx(x0, mar + 10, 7, false, "Page " + (p + 2) + " · " + size, true);
+    out.push(ops.join("\n"));
+  }
+  return out;
+}
+function makePdf(b, size, orient, withSchedule) {
+  const m = build(b), { svg, L } = drawSVG(m, Object.assign(viewOpts(b), { print: true }));
+  let [pw, ph] = SIZES[size]; if (orient === "Landscape") [pw, ph] = [ph, pw];
+  const mm = v => v * 72 / 25.4, k = { A4: 1, A3: 1, A2: 1.25, A1: 1.5, A0: 1.8 }[size];
+  const mar = mm(10), th = mm(24) * k, pad = mm(6) * k;
+  const ax = mar + pad, aw = pw - 2 * (mar + pad), atop = ph - mar - pad, ah = ph - 2 * mar - th - 2 * pad;
+  const s = Math.min(aw / L.W, ah / L.H, 1.15 * k);
+  const ox = ax + (aw - L.W * s) / 2;
+  const ops = [];
+  ops.push("q " + f2(s) + " 0 0 " + f2(-s) + " " + f2(ox) + " " + f2(atop) + " cm 1 J 1 j");
+  svgOps(svg, { fill: "#111111", stroke: "none" }, ops);
+  ops.push("Q");
+  // frame and title strip (page coordinates)
+  const fx = mar, fy = mar, fw = pw - 2 * mar, fh = ph - 2 * mar;
+  ops.push("q 0 0 0 RG " + f2(1.2 * k) + " w " + [fx, fy, fw, fh].map(f2).join(" ") + " re S " + f2(0.8 * k) + " w " + f2(fx) + " " + f2(fy + th) + " m " + f2(fx + fw) + " " + f2(fy + th) + " l S Q");
+  const t = b.title || {}, rev = (b.revs || [])[(b.revs || []).length - 1] || {};
+  const cols = [0.44, 0.18, 0.2, 0.18].map(v => v * fw);
+  let cx = fx;
+  const txt = (x, y, sz, bold, str, grey) => ops.push((grey ? "0.4 0.4 0.4" : "0 0 0") + " rg BT /" + (bold ? "F2" : "F1") + " " + f2(sz) + " Tf " + f2(x) + " " + f2(y) + " Td " + pdfStr(str) + " Tj ET");
+  const fit = (str, sz, bold, w) => { str = String(str || ""); while (str.length > 1 && textW(str, sz, bold) > w) str = str.slice(0, -2) + "…"; return str; };
+  const cells = [
+    [["DRAWING TITLE", t.title || b.name || "", 13 * k, true], ["SITE / PROJECT", [t.site, t.project].filter(Boolean).join(" · "), 9 * k, false]],
+    [["DRAWING NO.", t.number || "—", 11 * k, true], ["REVISION", [rev.rev, rev.date].filter(Boolean).join("   ") || "—", 9 * k, false]],
+    [["DRAWN BY", t.drawnBy || "—", 9 * k, false], ["CHECKED BY", t.checkedBy || "—", 9 * k, false]],
+    [["COMPANY", t.company || "—", 9 * k, true], ["SHEET", size + " " + (orient || ""), 9 * k, false]]];
+  cells.forEach((cell, i) => {
+    if (i) ops.push("q 0 0 0 RG " + f2(0.8 * k) + " w " + f2(cx) + " " + f2(fy) + " m " + f2(cx) + " " + f2(fy + th) + " l S Q");
+    const w = cols[i] - mm(4) * k;
+    txt(cx + mm(2) * k, fy + th - mm(4) * k, 6 * k, false, cell[0][0], true);
+    txt(cx + mm(2) * k, fy + th - mm(4) * k - cell[0][2] - 1 * k, cell[0][2], cell[0][3], fit(cell[0][1], cell[0][2], cell[0][3], w));
+    txt(cx + mm(2) * k, fy + mm(8) * k, 6 * k, false, cell[1][0], true);
+    txt(cx + mm(2) * k, fy + mm(3) * k, cell[1][2], cell[1][3], fit(cell[1][1], cell[1][2], cell[1][3], w));
+    cx += cols[i];
+  });
+  const pages = [ops.join("\n")];
+  if (withSchedule) pages.push(...schedulePages(b, pw, ph, k, mar, size));
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [" + pages.map((_, i) => (6 + 2 * i) + " 0 R").join(" ") + "] /Count " + pages.length + " >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+    "<< /Title " + pdfStr(t.title || b.name || "SLD") + " /Creator (SLD Builder) >>"];
+  pages.forEach((c, i) => {
+    objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + f2(pw) + " " + f2(ph) + "] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents " + (7 + 2 * i) + " 0 R >>");
+    objs.push("<< /Length " + c.length + " >>\nstream\n" + c + "\nendstream");
+  });
+  let pdf = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"; const offs = [];
+  objs.forEach((o, i) => { offs.push(pdf.length); pdf += (i + 1) + " 0 obj\n" + o + "\nendobj\n"; });
+  const xref = pdf.length;
+  pdf += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n" + offs.map(o => String(o).padStart(10, "0") + " 00000 n \n").join("");
+  pdf += "trailer\n<< /Size " + (objs.length + 1) + " /Root 1 0 R /Info 5 0 R >>\nstartxref\n" + xref + "\n%%EOF";
+  const bytes = new Uint8Array(pdf.length); for (let i = 0; i < pdf.length; i++) bytes[i] = pdf.charCodeAt(i) & 255;
+  return bytes;
+}
+window.__makePdf = makePdf;
+function openPdf() {
+  const b = S.board; if (!b) return;
+  const t = b.title || {};
+  const sz = h("select", {}, ...Object.keys(SIZES).map(x => h("option", { value: x, text: x }))); sz.value = SIZES[t.size] ? t.size : "A3";
+  const or = h("select", {}, h("option", { value: "Landscape", text: "Landscape" }), h("option", { value: "Portrait", text: "Portrait" })); or.value = t.orient || "Landscape";
+  const msg = h("div", { class: "msg" });
+  const sch = h("input", { type: "checkbox", style: "width:22px;height:22px" }); sch.checked = !!t.schedule;
+  const name = () => ((t.number ? t.number + " " : "") + (t.title || b.name || "SLD")).replace(/[^\w .()-]+/g, "").trim().slice(0, 80) + " " + sz.value + ".pdf";
+  const go = h("button", { type: "button", class: "acc" }, "Download PDF");
+  go.addEventListener("click", async () => {
+    go.disabled = true; msg.textContent = "Making the PDF…"; msg.className = "msg";
+    try { const bytes = makePdf(b, sz.value, or.value, sch.checked); await saveFile(name(), new Blob([bytes], { type: "application/pdf" }), msg); }
+    catch (e) { msg.textContent = "Couldn't make the PDF."; msg.className = "msg err"; }
+    finally { go.disabled = false; }
+  });
+  const warn = S.model && S.model.loose.length ? h("p", { class: "sub", text: S.model.loose.length + " unconnected item" + (S.model.loose.length > 1 ? "s are" : " is") + " left off the PDF." }) : null;
+  modal("Export PDF", h("div", { class: "form" }, h("label", {}, "Sheet size", sz), h("label", {}, "Orientation", or)),
+    h("label", { style: "display:flex;gap:10px;align-items:center;margin-top:12px;font-size:15px" }, sch, "Add an asset schedule page (and cable list)"),
+    h("p", { class: "sub", style: "margin-top:10px", text: "The drawing is scaled to fit the sheet, with a title block from Board details." }), warn, msg,
+    h("div", { class: "row", style: "margin-top:12px" }, h("button", { type: "button", on: { click: closeModal } }, "Close"), go));
+}
+$("#pdfBtn").addEventListener("click", openPdf);
+
+/* ---------- start ---------- */
+(async () => {
+  await initStore();
+  let last = null; try { last = localStorage.getItem("sldBuilderLast"); } catch (e) {}
+  if (S.boards.length) openBoard(S.boards.some(b => b.id === last) ? last : S.boards[0].id); else refresh();
+})();
+}
+</script>
+</body>
+</html>
